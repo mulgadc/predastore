@@ -62,9 +62,9 @@ func (g *intentGate) requireConverged(id handlers.IntentID, in handlers.Intent, 
 	assert.Zero(g.t, g.rb.count("commit", id.Epoch), "the reaper committed the shards of an aborted write")
 }
 
-// A crash at each point of a conditional write leaves an intent, and one
-// reaper pass reaches one of two states: the new object readable at the
-// floor, or the previous object current. A handoff holder is settled too.
+// A crash at each point of a conditional write leaves an intent, and reaper
+// passes reach one of two states: the new object readable at the floor, or
+// the previous object current. A handoff holder is settled too.
 // Verifies: ADR-0003:S7, ADR-0003:S11.
 func TestS7_ACrashAtAnyPointConvergesThroughTheIntent(t *testing.T) {
 	for _, c := range crashPoints {
@@ -90,7 +90,12 @@ func TestS7_ACrashAtAnyPointConvergesThroughTheIntent(t *testing.T) {
 					g.age()
 				}
 
-				g.pass()
+				// A held stream the crash left can still be open on a node, and an
+				// abort there answers Open, so later passes settle it.
+				require.Eventually(t, func() bool {
+					g.pass()
+					return len(g.intents()) == 0
+				}, 10*time.Second, 10*time.Millisecond, "the intent was not settled")
 
 				g.requireConverged(id, in, c.committed)
 			})
