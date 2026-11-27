@@ -104,6 +104,21 @@ func (m *fsmMeta) ScanFrom(_ context.Context, prefix, after string, limit int) (
 	return items, nil
 }
 
+// Txn applies a CommandTxn through the FSM as a replica does.
+func (m *fsmMeta) Txn(_ context.Context, checks []meta.TxnCheck, writes []meta.TxnWrite) (meta.TxnOutcome, []meta.TxnValue, error) {
+	switch r := m.apply(meta.Command{Type: meta.CommandTxn, Checks: checks, Writes: writes})[0].(type) {
+	case meta.TxnResult:
+		if r.Applied {
+			return meta.TxnApplied, nil, nil
+		}
+		return meta.TxnMismatch, r.Current, nil
+	case error:
+		return meta.TxnRefused, nil, r
+	default:
+		return meta.TxnRefused, nil, fmt.Errorf("unexpected transaction response %T", r)
+	}
+}
+
 var _ MetaClient = (*fsmMeta)(nil)
 
 // storeListing writes the listing row of each key in bucket, and with
