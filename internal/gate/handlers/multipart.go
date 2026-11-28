@@ -125,9 +125,9 @@ func storePart(
 	// Placement comes from the part's own object hash, so a retried part lands
 	// on the same nodes without anything deterministic on disk. Its epoch is its
 	// own: a part is an object and follows the same rules.
-	place, err := placeShards(ring, cfg, objectHash, size)
+	place, err := placeShards(ctx, ring, cfg, objectHash, size)
 	if err != nil {
-		return model.PartMetadata{}, writeResult{}, model.NewS3Error(model.ErrInternalError, "Failed to get shard placement", 500)
+		return model.PartMetadata{}, writeResult{}, epochError(err, "Failed to get shard placement")
 	}
 
 	place.partPlacement = partShardKey(uploadID, partNumber)

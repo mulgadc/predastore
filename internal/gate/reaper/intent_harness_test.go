@@ -333,9 +333,17 @@ type reaperBlob struct {
 	mu    sync.Mutex
 	down  map[config.NodeID]bool
 	calls map[string]int
+	// before, when set, runs ahead of every call, so a test can pause one.
+	before func(op string)
 }
 
 func (b *reaperBlob) record(op string, node config.NodeID, epoch uint64) error {
+	b.mu.Lock()
+	before := b.before
+	b.mu.Unlock()
+	if before != nil {
+		before(op)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.calls == nil {
@@ -444,28 +452,37 @@ type intentGate struct {
 func newIntentGate(t *testing.T) *intentGate {
 	t.Helper()
 	bc, ids := startBlobNodes(t, 4)
-	epochs, err := handlers.NewEpochMinter(99)
-	require.NoError(t, err)
 	store := newGateMeta()
 	g := &intentGate{
 		t: t, store: store, bc: bc, ring: placement.NewRing(ids),
 		cfg: handlers.Config{
 			Region: "ap-southeast-2", DataShards: 2, ParityShards: 1,
-			DegradedWrites: true, HintedHandoff: true, Epochs: epochs,
+			DegradedWrites: true, HintedHandoff: true,
 		},
 		cache: handlers.NewBucketCache([]handlers.BucketConfig{{Name: "bkt"}}),
 		rm:    &reaperMeta{gateMeta: store},
 		rb:    &reaperBlob{Client: bc},
 		clock: &testClock{now: time.Now()},
 	}
+	g.restart(nil)
 	g.wm = &writerMeta{gateMeta: store}
 	g.wb = &writerBlob{Client: bc, dead: &g.wm.dead}
+	var err error
 	g.svc, err = New(Config{
 		Meta: g.rm, Blob: g.rb, Workers: 4, PageSize: 2,
 		IntentMaxAge: testIntentAge, Now: g.clock.Now,
 	})
 	require.NoError(t, err)
 	return g
+}
+
+// restart is a new gate process on the same store: a fresh minter on the
+// given clock, nil for time.Now, that reads its ceiling back from meta.
+func (g *intentGate) restart(now func() time.Time) {
+	g.t.Helper()
+	epochs, err := handlers.NewEpochMinterWith(99, g.store, handlers.EpochMinterOptions{Now: now})
+	require.NoError(g.t, err)
+	g.cfg.Epochs = epochs
 }
 
 func (g *intentGate) serve(h http.Handler, method, key string, body []byte, header http.Header) *httptest.ResponseRecorder {

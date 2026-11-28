@@ -42,6 +42,7 @@ const (
 	ErrBadRequest              S3ErrorCode = "BadRequest"
 	ErrBadDigest               S3ErrorCode = "BadDigest"
 	ErrInvalidDigest           S3ErrorCode = "InvalidDigest"
+	ErrSlowDown                S3ErrorCode = "SlowDown"
 )
 
 // S3Error represents a typed S3 error with code and message.

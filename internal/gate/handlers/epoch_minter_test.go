@@ -1,11 +1,17 @@
 package handlers
 
 import (
+	"context"
+	"errors"
+	"maps"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/mulgadc/predastore/internal/config"
+	"github.com/mulgadc/predastore/internal/meta"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -14,12 +20,74 @@ import (
 // test is about two gates, in which case it wants two of these. It takes no
 // testing.T because the write benchmarks build a fixture too.
 func mustEpochs(node config.NodeID) *EpochMinter {
-	m, err := NewEpochMinter(node)
+	m, err := NewEpochMinter(node, newCeilingMeta())
 	if err != nil {
 		panic(err)
 	}
 	return m
 }
+
+// ceilingMeta is a leader-read store for the minter that counts its calls.
+// A fault, when set, answers each transaction in place of the store; one
+// that answers apply applies the transaction first, as a lost reply does.
+type ceilingMeta struct {
+	mu       sync.Mutex
+	rows     map[string][]byte
+	gets     int
+	scans    int
+	txns     int
+	getErr   error
+	txnFault func() (outcome meta.TxnOutcome, apply bool)
+}
+
+func newCeilingMeta() *ceilingMeta { return &ceilingMeta{rows: map[string][]byte{}} }
+
+func (c *ceilingMeta) LeaderGet(_ context.Context, key string) ([]byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gets++
+	if c.getErr != nil {
+		return nil, c.getErr
+	}
+	v, ok := c.rows[key]
+	if !ok {
+		return nil, meta.ErrNotFound
+	}
+	return slices.Clone(v), nil
+}
+
+func (c *ceilingMeta) LeaderScanFrom(_ context.Context, prefix, after string, limit int) ([]meta.Item, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.scans++
+	var items []meta.Item
+	for _, k := range slices.Sorted(maps.Keys(c.rows)) {
+		if strings.HasPrefix(k, prefix) && k > after && (limit <= 0 || len(items) < limit) {
+			items = append(items, meta.Item{Key: k, Value: slices.Clone(c.rows[k])})
+		}
+	}
+	return items, nil
+}
+
+func (c *ceilingMeta) Txn(_ context.Context, checks []meta.TxnCheck, writes []meta.TxnWrite) (meta.TxnOutcome, []meta.TxnValue, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.txns++
+	if c.txnFault != nil {
+		outcome, apply := c.txnFault()
+		if apply {
+			applyTxnWrites(c.rows, writes)
+		}
+		return outcome, nil, errors.New("injected transaction fault")
+	}
+	if ok, current := evalTxnChecks(c.rows, checks); !ok {
+		return meta.TxnMismatch, current, nil
+	}
+	applyTxnWrites(c.rows, writes)
+	return meta.TxnApplied, nil, nil
+}
+
+var _ EpochMeta = (*ceilingMeta)(nil)
 
 // frozen pins the minter's clock so a test can hold a millisecond open for as
 // long as it likes, which is the only way to reach the sequence field.
@@ -40,7 +108,7 @@ func TestAMintedEpochUnpacksToWhatWentIntoIt(t *testing.T) {
 	at := time.UnixMilli(1_800_000_000_123)
 	frozen(m, at)
 
-	e, err := m.Next()
+	e, err := m.Next(t.Context())
 	require.NoError(t, err)
 
 	ms, node, seq := epochParts(e)
@@ -53,7 +121,7 @@ func TestAMintedEpochUnpacksToWhatWentIntoIt(t *testing.T) {
 func TestNoMintIsEverZero(t *testing.T) {
 	m := mustEpochs(1)
 	for range 1000 {
-		e, err := m.Next()
+		e, err := m.Next(t.Context())
 		require.NoError(t, err)
 		require.NotZero(t, e, "epoch zero is reserved for an unset record")
 	}
@@ -66,7 +134,7 @@ func TestAFrozenClockStillIssuesRisingEpochs(t *testing.T) {
 	seen := make(map[uint64]bool, 4096)
 	prev := uint64(0)
 	for i := range 4096 {
-		e, err := m.Next()
+		e, err := m.Next(t.Context())
 		require.NoError(t, err)
 		require.Greater(t, e, prev, "the minter repeated or went backwards at mint %d", i)
 		require.False(t, seen[e], "duplicate epoch at mint %d", i)
@@ -81,11 +149,11 @@ func TestASpentSequenceBorrowsTheNextMillisecond(t *testing.T) {
 
 	// One mint per sequence value, so the next one has nowhere left to go.
 	for i := 0; i <= epochSeqMax; i++ {
-		_, err := m.Next()
+		_, err := m.Next(t.Context())
 		require.NoError(t, err)
 	}
 
-	e, err := m.Next()
+	e, err := m.Next(t.Context())
 	require.NoError(t, err)
 	ms, _, seq := epochParts(e)
 	assert.Equal(t, at.UnixMilli()+1, ms, "the minter should take the next millisecond")
@@ -111,7 +179,7 @@ func TestAClockThatStepsBackwardsCannotReissueAnEpoch(t *testing.T) {
 			*now = at.Add(time.Second)
 		}
 
-		e, err := m.Next()
+		e, err := m.Next(t.Context())
 		require.NoError(t, err)
 		require.Greater(t, e, prev, "the minter went backwards with the clock at step %d", i)
 		require.False(t, seen[e], "the minter reissued an epoch at step %d", i)
@@ -128,9 +196,9 @@ func TestTwoGatesOnOneClockNeverCollide(t *testing.T) {
 	// Identical clock, identical mint count: without the node field every
 	// pair here would be equal.
 	for i := 0; i <= epochSeqMax; i++ {
-		ea, err := a.Next()
+		ea, err := a.Next(t.Context())
 		require.NoError(t, err)
-		eb, err := b.Next()
+		eb, err := b.Next(t.Context())
 		require.NoError(t, err)
 		require.NotEqual(t, ea, eb, "two gates minted the same epoch at mint %d", i)
 	}
@@ -146,7 +214,7 @@ func TestConcurrentMintsAreAllDistinct(t *testing.T) {
 	for range workers {
 		wg.Go(func() {
 			for range each {
-				e, err := m.Next()
+				e, err := m.Next(t.Context())
 				assert.NoError(t, err)
 				out <- e
 			}
@@ -165,15 +233,15 @@ func TestConcurrentMintsAreAllDistinct(t *testing.T) {
 
 func TestAGateNeedsANodeIdThatFits(t *testing.T) {
 	for _, node := range []config.NodeID{0, epochNodeMax + 1, 5000} {
-		_, err := NewEpochMinter(node)
+		_, err := NewEpochMinter(node, newCeilingMeta())
 		assert.Error(t, err, "node id %d should be refused", node)
 	}
-	_, err := NewEpochMinter(epochNodeMax)
+	_, err := NewEpochMinter(epochNodeMax, newCeilingMeta())
 	assert.NoError(t, err)
 }
 
 func TestAWriteWithoutAMinterFailsRatherThanGuessing(t *testing.T) {
 	var m *EpochMinter
-	_, err := m.Next()
+	_, err := m.Next(t.Context())
 	assert.ErrorIs(t, err, errNoEpochMinter)
 }

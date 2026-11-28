@@ -122,7 +122,7 @@ var _ BlobClient = (*discardBlob)(nil)
 func syntheticPlace(t *testing.T, f writeFixture, size int64) ([32]byte, ObjectToShardNodes) {
 	t.Helper()
 	objectHash := model.ObjectHash("b", "k")
-	place, err := placeShards(f.ring, f.cfg, objectHash, size)
+	place, err := placeShards(context.Background(), f.ring, f.cfg, objectHash, size)
 	require.NoError(t, err)
 
 	return objectHash, place
@@ -302,7 +302,7 @@ func TestAShortBodyIsRefused(t *testing.T) {
 	f := newWriteFixture(2, 1)
 	bc := &discardBlob{}
 	objectHash := model.ObjectHash("b", "k")
-	place, err := placeShards(f.ring, f.cfg, objectHash, 8<<20)
+	place, err := placeShards(context.Background(), f.ring, f.cfg, objectHash, 8<<20)
 	require.NoError(t, err)
 
 	_, err = writeObject(context.Background(), bc, f.cfg, f.ring,

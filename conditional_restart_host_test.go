@@ -154,7 +154,7 @@ func (h *restartHost) conditionalCreate(object string, body []byte) string {
 	h.t.Helper()
 	var etag string
 	withHostClients(h.t, h.cfg, func(mc *meta.Client, bc *blob.Client, blobIDs []config.NodeID) {
-		epochs, err := handlers.NewEpochMinter(restartWriterNode)
+		epochs, err := handlers.NewEpochMinter(restartWriterNode, mc)
 		require.NoError(h.t, err)
 		wm := &keptIntentMeta{Client: mc}
 		put := handlers.PutObject(wm, bc, placement.NewRing(blobIDs), handlers.NewBucketCache(nil), handlers.Config{

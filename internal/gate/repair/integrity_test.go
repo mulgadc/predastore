@@ -282,7 +282,7 @@ func newS3Fixture(t *testing.T, k, m, nodeCount int) *s3Fixture {
 	t.Helper()
 	f := &s3Fixture{c: newCluster(t, k, m, nodeCount), mc: &s3Meta{rows: map[string][]byte{}}}
 	f.nodes = startRealNodes(t, f.c.nodes)
-	epochs, err := handlers.NewEpochMinter(99)
+	epochs, err := handlers.NewEpochMinter(99, f.mc)
 	require.NoError(t, err)
 	cfg := handlers.Config{
 		Region: "ap-southeast-2", DataShards: k, ParityShards: m,

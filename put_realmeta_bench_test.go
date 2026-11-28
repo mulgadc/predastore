@@ -40,9 +40,9 @@ var realMetaSizes = []struct {
 
 var realMetaModes = []string{"unconditional", "if-none-match", "if-match"}
 
-// BenchmarkPutObjectRealMeta is the PutObject handler against a fresh running
-// host per case: three raft meta replicas and three blob nodes on its pipe, so
-// every placement swap, intent and transaction is a replicated raft write.
+// BenchmarkPutObjectRealMeta is PutObject against a fresh host per case: three
+// raft meta replicas and three blob nodes, with the epoch ceiling in that meta.
+// A plain case reserves once a window, and a forced case for every write.
 func BenchmarkPutObjectRealMeta(b *testing.B) {
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.DiscardHandler))
@@ -51,37 +51,43 @@ func BenchmarkPutObjectRealMeta(b *testing.B) {
 	for _, sz := range realMetaSizes {
 		body := bytes.Repeat([]byte("x"), sz.size)
 		for _, mode := range realMetaModes {
-			b.Run(sz.name+"/"+mode+"/single", func(b *testing.B) {
-				h := startRealMetaHost(b)
-				w := h.writer(b, mode, body, sz.name+"-"+mode+"-s")
-				b.SetBytes(int64(sz.size))
-				b.ReportAllocs()
-				b.ResetTimer()
-				for range b.N {
-					if err := w.write(); err != nil {
-						b.Fatal(err)
-					}
+			for _, forced := range []bool{false, true} {
+				name := sz.name + "/" + mode + "/"
+				if forced {
+					name += "forced/"
 				}
-			})
-			b.Run(sz.name+"/"+mode+"/concurrent", func(b *testing.B) {
-				h := startRealMetaHost(b)
-				writers := make(chan *realMetaWriter, runtime.GOMAXPROCS(0))
-				for i := range cap(writers) {
-					writers <- h.writer(b, mode, body, fmt.Sprintf("%s-%s-c%d", sz.name, mode, i))
-				}
-				b.SetBytes(int64(sz.size))
-				b.ReportAllocs()
-				b.ResetTimer()
-				b.RunParallel(func(pb *testing.PB) {
-					w := <-writers
-					for pb.Next() {
+				b.Run(name+"single", func(b *testing.B) {
+					h := startRealMetaHost(b, forced)
+					w := h.writer(b, mode, body, sz.name+"-"+mode+"-s")
+					b.SetBytes(int64(sz.size))
+					b.ReportAllocs()
+					b.ResetTimer()
+					for range b.N {
 						if err := w.write(); err != nil {
-							b.Error(err)
-							return
+							b.Fatal(err)
 						}
 					}
 				})
-			})
+				b.Run(name+"concurrent", func(b *testing.B) {
+					h := startRealMetaHost(b, forced)
+					writers := make(chan *realMetaWriter, runtime.GOMAXPROCS(0))
+					for i := range cap(writers) {
+						writers <- h.writer(b, mode, body, fmt.Sprintf("%s-%s-c%d", sz.name, mode, i))
+					}
+					b.SetBytes(int64(sz.size))
+					b.ReportAllocs()
+					b.ResetTimer()
+					b.RunParallel(func(pb *testing.PB) {
+						w := <-writers
+						for pb.Next() {
+							if err := w.write(); err != nil {
+								b.Error(err)
+								return
+							}
+						}
+					})
+				})
+			}
 		}
 	}
 }
@@ -91,8 +97,9 @@ type realMetaHost struct {
 }
 
 // startRealMetaHost runs one host until the benchmark ends, and builds a
-// PutObject handler on meta and blob clients that dial its nodes.
-func startRealMetaHost(b *testing.B) *realMetaHost {
+// PutObject handler on clients that dial its nodes. Forced makes the minter
+// reserve its ceiling for every write.
+func startRealMetaHost(b *testing.B, forced bool) *realMetaHost {
 	b.Helper()
 	// Every listener stays open until all ports are taken, so no two match.
 	var held []net.Listener
@@ -169,7 +176,7 @@ func startRealMetaHost(b *testing.B) *realMetaHost {
 	}
 	awaitRealMetaReady(b, cfg.Hosts[0].AdminPort)
 
-	epochs, err := handlers.NewEpochMinter(1)
+	epochs, err := handlers.NewEpochMinterWith(1, mc, handlers.EpochMinterOptions{ReserveEveryCall: forced})
 	if err != nil {
 		b.Fatal(err)
 	}

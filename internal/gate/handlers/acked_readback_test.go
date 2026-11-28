@@ -107,7 +107,7 @@ func (f *faultyBlob) Put(
 		return nil, errInjected
 	case slices.Contains(armed.phantom, req.Index):
 		_, _ = io.Copy(io.Discard, body)
-		newer, err := f.epochs.Next()
+		newer, err := f.epochs.Next(ctx)
 		if err != nil {
 			return nil, err
 		}

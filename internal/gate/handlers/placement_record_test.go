@@ -403,7 +403,7 @@ func TestOnlyAVersion2RecordReportsAModificationTime(t *testing.T) {
 	minter := mustEpochs(3)
 	at := time.UnixMilli(1_800_000_000_123)
 	frozen(minter, at)
-	epoch, err := minter.Next()
+	epoch, err := minter.Next(t.Context())
 	if err != nil {
 		t.Fatalf("Next() error = %v", err)
 	}

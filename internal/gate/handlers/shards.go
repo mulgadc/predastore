@@ -214,13 +214,13 @@ func isCapacityWriteFailure(err error) bool {
 // The epoch is minted here, once, before any shard is written, and the same
 // value goes to every shard and into the record. A retry mints a new one: two
 // attempts must never be mistaken for one complete write.
-func placeShards(ring *placement.Ring, cfg Config, objectHash [32]byte, size int64) (ObjectToShardNodes, error) {
+func placeShards(ctx context.Context, ring *placement.Ring, cfg Config, objectHash [32]byte, size int64) (ObjectToShardNodes, error) {
 	nodes, err := ring.Nodes(objectHash, cfg.TotalShards())
 	if err != nil {
 		return ObjectToShardNodes{}, err
 	}
 
-	epoch, err := cfg.Epochs.Next()
+	epoch, err := cfg.Epochs.Next(ctx)
 	if err != nil {
 		return ObjectToShardNodes{}, err
 	}
@@ -233,6 +233,15 @@ func placeShards(ring *placement.Ring, cfg Config, objectHash [32]byte, size int
 		DataShardNodes:   append([]config.NodeID(nil), nodes[:cfg.DataShards]...),
 		ParityShardNodes: append([]config.NodeID(nil), nodes[cfg.DataShards:]...),
 	}, nil
+}
+
+// epochError answers a write that got no epoch. A failed reservation is
+// SlowDown: nothing was written, and a retry can succeed.
+func epochError(err error, message string) error {
+	if errors.Is(err, ErrEpochUnavailable) {
+		return model.NewS3Error(model.ErrSlowDown, "Please reduce your request rate.", http.StatusServiceUnavailable)
+	}
+	return model.NewS3Error(model.ErrInternalError, message, http.StatusInternalServerError)
 }
 
 // countingReader records how many bytes were actually read, so a body that

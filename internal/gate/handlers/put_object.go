@@ -91,9 +91,9 @@ func PutObject(mc MetaClient, bc BlobClient, ring *placement.Ring, cache *Bucket
 		// Placement, and the write epoch every shard is stamped with, are fixed
 		// before the first byte moves: the record the read path will dial has to
 		// be the same list the shards were written to.
-		place, err := placeShards(ring, cfg, objectHash, size)
+		place, err := placeShards(ctx, ring, cfg, objectHash, size)
 		if err != nil {
-			HandleError(w, r, model.NewS3Error(model.ErrInternalError, err.Error(), 500))
+			HandleError(w, r, epochError(err, err.Error()))
 			return
 		}
 

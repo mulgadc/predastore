@@ -70,6 +70,11 @@ func (m *gateMeta) Scan(ctx context.Context, prefix string, limit int) ([]meta.I
 	return m.ScanFrom(ctx, prefix, "", limit)
 }
 
+// LeaderScanFrom is ScanFrom: the one store is its own leader.
+func (m *gateMeta) LeaderScanFrom(ctx context.Context, prefix, after string, limit int) ([]meta.Item, error) {
+	return m.ScanFrom(ctx, prefix, after, limit)
+}
+
 func (m *gateMeta) ScanFrom(_ context.Context, prefix, after string, limit int) ([]meta.Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

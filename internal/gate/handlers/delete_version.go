@@ -72,9 +72,9 @@ func appendDeleteMarker(ctx context.Context, mc MetaClient, cfg Config, bucket, 
 		versionID = minted
 	}
 
-	epoch, err := cfg.Epochs.Next()
+	epoch, err := cfg.Epochs.Next(ctx)
 	if err != nil {
-		return deleteOutcome{}, model.NewS3Error(model.ErrInternalError, err.Error(), 500)
+		return deleteOutcome{}, epochError(err, err.Error())
 	}
 
 	rec := VersionRecord{
