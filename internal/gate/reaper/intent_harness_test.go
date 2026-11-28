@@ -461,9 +461,9 @@ func newIntentGate(t *testing.T) *intentGate {
 			Region: "ap-southeast-2", DataShards: 2, ParityShards: 1,
 			DegradedWrites: true, HintedHandoff: true,
 		},
-		cache: handlers.NewBucketCache([]handlers.BucketConfig{{Name: "bkt"}}),
-		rm:    &reaperMeta{gateMeta: store},
-		rb:    &reaperBlob{Client: bc},
+		cache:    handlers.NewBucketCache([]handlers.BucketConfig{{Name: "bkt"}}),
+		rm:       &reaperMeta{gateMeta: store},
+		rb:       &reaperBlob{Client: bc},
 		clock:    &testClock{now: time.Now()},
 		epochDir: t.TempDir(),
 	}

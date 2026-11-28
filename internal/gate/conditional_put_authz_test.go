@@ -2,6 +2,7 @@ package gate
 
 import (
 	"bytes"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -55,9 +56,7 @@ func (g readGate) do(method, target, accessKey string, body []byte, header http.
 	g.t.Helper()
 	req := httptest.NewRequest(method, target, bytes.NewReader(body))
 	req.ContentLength = int64(len(body))
-	for k, v := range header {
-		req.Header[k] = v
-	}
+	maps.Copy(req.Header, header)
 	if endpoint != nil {
 		h := testHeader()
 		req.RemoteAddr = h.Source.String()

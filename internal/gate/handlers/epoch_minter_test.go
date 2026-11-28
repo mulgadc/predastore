@@ -36,10 +36,10 @@ type ceilingMeta struct {
 	rows     map[string][]byte
 	gets     int
 	txns     int
-	// order, when set, records each transaction beside the file operations.
-	order    *opLog
 	getErr   error
 	txnFault func() (outcome meta.TxnOutcome, apply bool)
+	// order, when set, records each transaction beside the file operations.
+	order *opLog
 }
 
 func newCeilingMeta() *ceilingMeta { return &ceilingMeta{rows: map[string][]byte{}} }
@@ -103,9 +103,9 @@ func (l *opLog) list() []string {
 // memFS is an in-memory ceiling filesystem. A file is durable once its
 // directory is synced after the rename that placed it; crash drops the rest.
 type memFS struct {
-	mu      sync.Mutex
-	files   map[string][]byte
-	durable map[string][]byte
+	mu       sync.Mutex
+	files    map[string][]byte
+	durable  map[string][]byte
 	readErr  error
 	writeErr error
 	order    *opLog
