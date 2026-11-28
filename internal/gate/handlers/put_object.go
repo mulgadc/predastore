@@ -58,17 +58,6 @@ func PutObject(mc MetaClient, bc BlobClient, ring *placement.Ring, cache *Bucket
 			return
 		}
 
-		// Which shard set this write lands in is settled before the first byte
-		// moves, because the shards are addressed by the hash. On a versioned
-		// bucket that is a hash of its own, so the previous version stays live
-		// rather than becoming a generation the blob nodes will reclaim.
-		target, err := resolveWriteTarget(ctx, mc, cache, bucket, key)
-		if err != nil {
-			HandleError(w, r, model.NewS3Error(model.ErrInternalError, err.Error(), 500))
-			return
-		}
-		objectHash := target.hash
-
 		body, size, dec := decodeBody(r)
 		if size < 0 {
 			HandleError(w, r, model.ErrMissingContentLengthError)
@@ -88,15 +77,6 @@ func PutObject(mc MetaClient, bc BlobClient, ring *placement.Ring, cache *Bucket
 			return
 		}
 
-		// Placement, and the write epoch every shard is stamped with, are fixed
-		// before the first byte moves: the record the read path will dial has to
-		// be the same list the shards were written to.
-		place, err := placeShards(ctx, ring, cfg, objectHash, size)
-		if err != nil {
-			HandleError(w, r, epochError(err, err.Error()))
-			return
-		}
-
 		// The ETag is MD5 over the body, teed off the read the write path
 		// already performs rather than a second pass over a buffered copy.
 		// An EBS chunk is checked with CRC64NVME instead and pays for no MD5.
@@ -112,13 +92,32 @@ func PutObject(mc MetaClient, bc BlobClient, ring *placement.Ring, cache *Bucket
 		if conditional {
 			conditionalWrite(w, r, &conditionalPut{
 				mc: mc, bc: bc, ring: ring, cfg: cfg,
-				bucket: bucket, key: key, cond: cond, target: target, place: place,
+				bucket: bucket, key: key, cond: cond,
 				body: io.TeeReader(body, digest), size: size,
 				seal: func(place *ObjectToShardNodes) error {
 					return sealRecord(r, dec, place, attrs, digest, crc, wantCRC, ebs)
 				},
 				ebs: ebs, phase: phase,
 			})
+			return
+		}
+
+		// Which shard set this write lands in is settled before the first byte
+		// moves, because the shards are addressed by the hash. On a versioned
+		// bucket that is a hash of its own, so the previous version stays live.
+		target, err := resolveWriteTarget(ctx, mc, cache, bucket, key)
+		if err != nil {
+			HandleError(w, r, model.NewS3Error(model.ErrInternalError, err.Error(), 500))
+			return
+		}
+		objectHash := target.hash
+
+		// Placement, and the write epoch every shard is stamped with, are fixed
+		// before the first byte moves: the record the read path will dial has to
+		// be the same list the shards were written to.
+		place, err := placeShards(ctx, ring, cfg, objectHash, size)
+		if err != nil {
+			HandleError(w, r, epochError(err, err.Error()))
 			return
 		}
 

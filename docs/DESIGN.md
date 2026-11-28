@@ -616,9 +616,11 @@ It answers `501 NotImplemented` before it reads the body when `If-None-Match` ha
 The unconditional order above publishes the shards before the record, so a write that a condition refuses would already have replaced the live generation.
 A conditional write uses a different order:
 
-1. **Early check.** The gate reads the rows that define the current object with `LeaderGet` and evaluates the condition.
+1. **Early check.** The gate reads the bucket's versioning row and the rows that define the current object with `LeaderGet`, and evaluates the condition.
+   It does not use the versioning cache of the object paths, because a stale status selects the wrong rows.
    A failed condition answers `412 PreconditionFailed`, or `404 NoSuchKey` for `If-Match` on an absent key, and writes nothing.
    This check only prevents a wasted upload, and the transaction in step 4 decides the result.
+   Only a condition that holds reserves a write epoch, so a failed condition never answers `503 SlowDown` and never raises the ceiling.
 2. **Open the streams.** The gate opens a held put to every owner and waits for each `Registered` envelope before it sends a body byte.
    A node that sends no `Registered` gets no body.
    When fewer than `K` owners register, the gate answers before it writes an intent, with `501` when nodes without held writes cause the shortfall and the usual write error otherwise.
@@ -630,7 +632,7 @@ A conditional write uses a different order:
 5. **Commit.** After the transaction applies, the gate commits the shards on every candidate and releases the generation that the write displaced.
    The response is `200` only when `K` shards are committed at the write's epoch.
 
-The transaction checks the bytes of every row that defines the current object, so it applies only to the state that the condition was evaluated against.
+The transaction checks the bucket's versioning row as the gate read it and the bytes of every row that defines the current object, so it applies only to the state that the condition was evaluated against.
 
 | Bucket | Checks | Writes |
 | --- | --- | --- |
@@ -647,9 +649,10 @@ The meta answer decides what the gate does next:
 - **Applied:** commit and release as in step 5.
   When the transaction applied but fewer than `K` shard commits succeed, the answer is `500`.
   The object stays readable, because a read commits the held shards that its record names, and the reaper commits the rest.
-- **Mismatch on the object rows:** the gate reads the current object again and evaluates the condition again.
+- **Mismatch on the object rows or the versioning row:** the gate reads the versioning row and the current object again and evaluates the condition again.
   A failed condition aborts the write and answers `412` or `404`.
-  A condition that still holds means that another write left the same ETag, and the gate sends a new transaction against the new rows.
+  A condition that still holds under a changed versioning status aborts the write and answers `409 ConditionalRequestConflict`, because its shards are addressed for the old status.
+  A condition that still holds otherwise means that another write left the same ETag, and the gate sends a new transaction against the new rows.
   After three mismatches it aborts and answers `409 ConditionalRequestConflict`.
 - **Mismatch on the intent:** the reaper fenced the write, so the write can never publish.
   The gate aborts the shards and answers `500`.

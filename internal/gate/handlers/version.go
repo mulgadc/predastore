@@ -300,6 +300,11 @@ func resolveWriteTarget(ctx context.Context, mc MetaClient, cache *BucketCache, 
 	if err != nil {
 		return writeTarget{}, err
 	}
+	return writeTargetFor(status, bucket, key)
+}
+
+// writeTargetFor is the shard set a write lands in under a versioning status.
+func writeTargetFor(status, bucket, key string) (writeTarget, error) {
 	if status != VersioningEnabled {
 		target := writeTarget{hash: model.ObjectHash(bucket, key)}
 		// A suspended bucket names the version it wrote; a bucket that has never

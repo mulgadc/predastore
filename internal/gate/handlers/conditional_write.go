@@ -130,6 +130,7 @@ func heldClientOf(bc BlobClient) HeldBlobClient {
 var errHoldShortfall = errors.New("too few blob nodes hold a conditional write")
 
 // conditionalPut is one conditional PutObject after the handler's validation.
+// The write sets target and place once its condition holds.
 type conditionalPut struct {
 	mc     MetaClient
 	bc     BlobClient
@@ -158,17 +159,23 @@ type currentObject struct {
 	displaced []byte
 }
 
-// conditionalWrite runs a conditional PutObject: evaluate, open held streams,
-// write the intent, stream, then commit the metadata in one transaction that
-// applies only to the state the condition was evaluated against.
+// conditionalWrite runs a conditional PutObject: evaluate, reserve an epoch,
+// open held streams, write the intent, stream, then commit the metadata in one
+// transaction that applies only to the state the condition was evaluated against.
 func conditionalWrite(w http.ResponseWriter, r *http.Request, p *conditionalPut) {
 	ctx := r.Context()
-	cur, err := readCurrentObject(ctx, p.mc, p.bucket, p.key, p.target)
+	st, err := readWriteState(ctx, p.mc, p.bucket, p.key, nil)
 	if err != nil {
 		answerReadError(w, r, err)
 		return
 	}
-	if answerCondition(w, r, p.key, p.cond.eval(cur.place)) {
+	if answerCondition(w, r, p.key, p.cond.eval(st.cur.place)) {
+		return
+	}
+	cur, status := st.cur, st.status
+	p.target = st.target
+	if p.place, err = placeShards(ctx, p.ring, p.cfg, p.target.hash, p.size); err != nil {
+		HandleError(w, r, epochError(err, err.Error()))
 		return
 	}
 
@@ -258,23 +265,25 @@ func conditionalWrite(w http.ResponseWriter, r *http.Request, p *conditionalPut)
 				return
 			}
 			mismatches++
-			if cur, err = readCurrentObject(ctx, p.mc, p.bucket, p.key, p.target); err != nil {
+			next, err := readWriteState(ctx, p.mc, p.bucket, p.key, &writeState{status: status, target: p.target})
+			if err != nil {
 				abandonIntentIf(ctx, p, id, intent)
 				answerReadError(w, r, err)
 				return
 			}
+			cur = next.cur
 			verdict := p.cond.eval(cur.place)
-			// A held If-None-Match after a mismatch means a create and a delete
-			// ran during the write; a held If-Match that keeps meeting changes
-			// gives up after three.
-			if verdict == conditionHolds && (p.cond.ifNoneMatch || mismatches >= maxConditionalMismatches) {
-				abandonIntentIf(ctx, p, id, intent)
-				answerConflict(w, r)
-				return
-			}
 			if verdict != conditionHolds {
 				abandonIntentIf(ctx, p, id, intent)
 				answerCondition(w, r, p.key, verdict)
+				return
+			}
+			// A held If-None-Match after a mismatch means a create and a delete
+			// ran during the write, and a changed versioning status means its shards
+			// address a state that is gone. A held If-Match gives up after three.
+			if next.status != status || p.cond.ifNoneMatch || mismatches >= maxConditionalMismatches {
+				abandonIntentIf(ctx, p, id, intent)
+				answerConflict(w, r)
 				return
 			}
 
@@ -449,6 +458,49 @@ func releaseOf(displaced []byte, mine uint64, target writeTarget) *IntentRelease
 		return nil
 	}
 	return &IntentRelease{Epoch: prev.WriteEpoch, Nodes: prev.AllNodes()}
+}
+
+// writeState is what a conditional write is evaluated against: the bucket's
+// versioning status, the target a write under it has, and the current object.
+type writeState struct {
+	status string
+	target writeTarget
+	cur    currentObject
+}
+
+// readWriteState reads the versioning status and the current object from the
+// leader, with checks that pin both. A status equal to prev's keeps its target.
+func readWriteState(ctx context.Context, mc MetaClient, bucket, key string, prev *writeState) (writeState, error) {
+	status, check, err := readVersioning(ctx, mc, bucket)
+	if err != nil {
+		return writeState{}, err
+	}
+	var target writeTarget
+	if prev != nil && prev.status == status {
+		target = prev.target
+	} else if target, err = writeTargetFor(status, bucket, key); err != nil {
+		return writeState{}, err
+	}
+	cur, err := readCurrentObject(ctx, mc, bucket, key, target)
+	if err != nil {
+		return writeState{}, err
+	}
+	cur.checks = append(cur.checks, check)
+	return writeState{status: status, target: target, cur: cur}, nil
+}
+
+// readVersioning reads a bucket's versioning status from the leader, past the
+// cache, and the check that pins the row as read.
+func readVersioning(ctx context.Context, mc MetaClient, bucket string) (string, meta.TxnCheck, error) {
+	stored := TableKey(model.TableBucketVersioning, bucket)
+	row, err := mc.LeaderGet(ctx, stored)
+	switch {
+	case errors.Is(err, meta.ErrNotFound):
+		return "", meta.TxnCheck{Key: []byte(stored), Absent: true}, nil
+	case err != nil:
+		return "", meta.TxnCheck{}, err
+	}
+	return string(row), meta.TxnCheck{Key: []byte(stored), Value: row}, nil
 }
 
 // readCurrentObject reads, from the leader, the rows that define the current

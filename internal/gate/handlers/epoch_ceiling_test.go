@@ -724,7 +724,12 @@ func TestS7_ASuspendedDeleteWhoseMarkerCannotReserveRemovesNothing(t *testing.T)
 // armEpochFailure moves the fixture's minter past its ceiling, so its next
 // epoch needs a reservation, and fails that the named way.
 func armEpochFailure(f handlerFixture, how string) {
-	m := f.cfg.Epochs
+	armMinterFailure(f.cfg.Epochs, how)
+}
+
+// armMinterFailure is armEpochFailure for one minter. It answers the minter's
+// store, so a caller can count the reservations sent.
+func armMinterFailure(m *EpochMinter, how string) *ceilingMeta {
 	mc := m.mc.(*ceilingMeta)
 	m.mu.Lock()
 	m.now = func() time.Time { return time.Now().Add(time.Hour) }
@@ -747,4 +752,5 @@ func armEpochFailure(f handlerFixture, how string) {
 		disk.writeErr = errors.New("disk full")
 		disk.mu.Unlock()
 	}
+	return mc
 }
