@@ -3,9 +3,10 @@ package handlers
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"maps"
+	"path"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,7 +21,7 @@ import (
 // test is about two gates, in which case it wants two of these. It takes no
 // testing.T because the write benchmarks build a fixture too.
 func mustEpochs(node config.NodeID) *EpochMinter {
-	m, err := NewEpochMinter(node, newCeilingMeta())
+	m, err := NewEpochMinterWith(node, newCeilingMeta(), memOptions(newMemFS()))
 	if err != nil {
 		panic(err)
 	}
@@ -34,8 +35,9 @@ type ceilingMeta struct {
 	mu       sync.Mutex
 	rows     map[string][]byte
 	gets     int
-	scans    int
 	txns     int
+	// order, when set, records each transaction beside the file operations.
+	order    *opLog
 	getErr   error
 	txnFault func() (outcome meta.TxnOutcome, apply bool)
 }
@@ -56,23 +58,11 @@ func (c *ceilingMeta) LeaderGet(_ context.Context, key string) ([]byte, error) {
 	return slices.Clone(v), nil
 }
 
-func (c *ceilingMeta) LeaderScanFrom(_ context.Context, prefix, after string, limit int) ([]meta.Item, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.scans++
-	var items []meta.Item
-	for _, k := range slices.Sorted(maps.Keys(c.rows)) {
-		if strings.HasPrefix(k, prefix) && k > after && (limit <= 0 || len(items) < limit) {
-			items = append(items, meta.Item{Key: k, Value: slices.Clone(c.rows[k])})
-		}
-	}
-	return items, nil
-}
-
 func (c *ceilingMeta) Txn(_ context.Context, checks []meta.TxnCheck, writes []meta.TxnWrite) (meta.TxnOutcome, []meta.TxnValue, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.txns++
+	c.order.add("txn")
 	if c.txnFault != nil {
 		outcome, apply := c.txnFault()
 		if apply {
@@ -89,6 +79,104 @@ func (c *ceilingMeta) Txn(_ context.Context, checks []meta.TxnCheck, writes []me
 
 var _ EpochMeta = (*ceilingMeta)(nil)
 
+// opLog is the order in which file operations and transactions happened.
+type opLog struct {
+	mu  sync.Mutex
+	ops []string
+}
+
+func (l *opLog) add(op string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ops = append(l.ops, op)
+}
+
+func (l *opLog) list() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.ops)
+}
+
+// memFS is an in-memory ceiling filesystem. A file is durable once its
+// directory is synced after the rename that placed it; crash drops the rest.
+type memFS struct {
+	mu      sync.Mutex
+	files   map[string][]byte
+	durable map[string][]byte
+	readErr  error
+	writeErr error
+	order    *opLog
+}
+
+func newMemFS() *memFS {
+	return &memFS{files: map[string][]byte{}, durable: map[string][]byte{}}
+}
+
+var _ ceilingFS = (*memFS)(nil)
+
+func memOptions(m *memFS) EpochMinterOptions { return EpochMinterOptions{Dir: "/gate", fs: m} }
+
+func (m *memFS) MkdirAll(string) error { return nil }
+
+func (m *memFS) ReadFile(name string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.readErr != nil {
+		return nil, m.readErr
+	}
+	v, ok := m.files[name]
+	if !ok {
+		return nil, fs.ErrNotExist
+	}
+	return slices.Clone(v), nil
+}
+
+func (m *memFS) WriteFileSync(name string, data []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.order.add("write+sync " + path.Base(name))
+	if m.writeErr != nil {
+		return m.writeErr
+	}
+	m.files[name] = slices.Clone(data)
+	return nil
+}
+
+func (m *memFS) Rename(oldpath, newpath string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.order.add("rename " + path.Base(oldpath) + " " + path.Base(newpath))
+	v, ok := m.files[oldpath]
+	if !ok {
+		return fs.ErrNotExist
+	}
+	delete(m.files, oldpath)
+	m.files[newpath] = v
+	return nil
+}
+
+func (m *memFS) SyncDir(dir string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.order.add("syncdir " + dir)
+	for name, v := range m.files {
+		if path.Dir(name) == dir {
+			m.durable[name] = slices.Clone(v)
+		}
+	}
+	return nil
+}
+
+// crash keeps only what a synced directory made durable.
+func (m *memFS) crash() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.files = maps.Clone(m.durable)
+}
+
 // frozen pins the minter's clock so a test can hold a millisecond open for as
 // long as it likes, which is the only way to reach the sequence field.
 func frozen(m *EpochMinter, at time.Time) *time.Time {
@@ -98,7 +186,7 @@ func frozen(m *EpochMinter, at time.Time) *time.Time {
 }
 
 func epochParts(e uint64) (ms int64, node, seq uint64) {
-	return int64(e >> (epochNodeBits + epochSeqBits)),
+	return int64((e &^ epochMark) >> epochMsShift),
 		e >> epochSeqBits & epochNodeMax,
 		e & epochSeqMax
 }
@@ -112,6 +200,7 @@ func TestAMintedEpochUnpacksToWhatWentIntoIt(t *testing.T) {
 	require.NoError(t, err)
 
 	ms, node, seq := epochParts(e)
+	assert.Equal(t, epochMark, e&epochMark, "bit 63 is not set")
 	assert.Equal(t, at.UnixMilli(), ms)
 	assert.Equal(t, uint64(7), node)
 	assert.Equal(t, uint64(0), seq)
@@ -233,10 +322,10 @@ func TestConcurrentMintsAreAllDistinct(t *testing.T) {
 
 func TestAGateNeedsANodeIdThatFits(t *testing.T) {
 	for _, node := range []config.NodeID{0, epochNodeMax + 1, 5000} {
-		_, err := NewEpochMinter(node, newCeilingMeta())
+		_, err := NewEpochMinterWith(node, newCeilingMeta(), memOptions(newMemFS()))
 		assert.Error(t, err, "node id %d should be refused", node)
 	}
-	_, err := NewEpochMinter(epochNodeMax, newCeilingMeta())
+	_, err := NewEpochMinterWith(epochNodeMax, newCeilingMeta(), memOptions(newMemFS()))
 	assert.NoError(t, err)
 }
 

@@ -16,7 +16,9 @@ func BenchmarkEpochMinterNext(b *testing.B) {
 			name = "forced"
 		}
 		b.Run(name, func(b *testing.B) {
-			m, err := NewEpochMinterWith(1, newCeilingMeta(), EpochMinterOptions{ReserveEveryCall: forced})
+			opts := memOptions(newMemFS())
+			opts.ReserveEveryCall = forced
+			m, err := NewEpochMinterWith(1, newCeilingMeta(), opts)
 			if err != nil {
 				b.Fatal(err)
 			}

@@ -447,6 +447,8 @@ type intentGate struct {
 	rb    *reaperBlob
 	clock *testClock
 	svc   *Service
+	// epochDir is the gate's node directory, kept across restarts.
+	epochDir string
 }
 
 func newIntentGate(t *testing.T) *intentGate {
@@ -462,7 +464,8 @@ func newIntentGate(t *testing.T) *intentGate {
 		cache: handlers.NewBucketCache([]handlers.BucketConfig{{Name: "bkt"}}),
 		rm:    &reaperMeta{gateMeta: store},
 		rb:    &reaperBlob{Client: bc},
-		clock: &testClock{now: time.Now()},
+		clock:    &testClock{now: time.Now()},
+		epochDir: t.TempDir(),
 	}
 	g.restart(nil)
 	g.wm = &writerMeta{gateMeta: store}
@@ -476,11 +479,12 @@ func newIntentGate(t *testing.T) *intentGate {
 	return g
 }
 
-// restart is a new gate process on the same store: a fresh minter on the
-// given clock, nil for time.Now, that reads its ceiling back from meta.
+// restart is a new gate process on the same store and node directory: a
+// fresh minter on the given clock, nil for time.Now, that reads its ceiling
+// back from its file and from meta.
 func (g *intentGate) restart(now func() time.Time) {
 	g.t.Helper()
-	epochs, err := handlers.NewEpochMinterWith(99, g.store, handlers.EpochMinterOptions{Now: now})
+	epochs, err := handlers.NewEpochMinterWith(99, g.store, handlers.EpochMinterOptions{Dir: g.epochDir, Now: now})
 	require.NoError(g.t, err)
 	g.cfg.Epochs = epochs
 }

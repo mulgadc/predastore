@@ -202,8 +202,9 @@ func gateConfig(
 	c *Config, host HostConfig, n NodeConfig, mc gate.MetaClient, bc gate.BlobClient,
 ) gate.Config {
 	return gate.Config{
-		Region: c.Region,
-		NodeID: n.ID,
+		Region:   c.Region,
+		NodeID:   n.ID,
+		EpochDir: config.NodeDataDir(host, n),
 		RS: gate.RS{
 			Data: c.RS.Data, Parity: c.RS.Parity,
 			DegradedWrites: c.RS.DegradedWritesEnabled(), HintedHandoff: c.RS.HintedHandoffEnabled(),

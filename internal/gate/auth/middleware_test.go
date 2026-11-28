@@ -96,8 +96,9 @@ func sessionGate(t *testing.T, p auth.CredentialProvider) http.Handler {
 	t.Helper()
 	cert, key, _ := testcerts.Generate(t)
 	s, err := gate.New(gate.Config{
-		Region: sessionRegion,
-		NodeID: 1,
+		Region:   sessionRegion,
+		NodeID:   1,
+		EpochDir: t.TempDir(),
 		Buckets: []handlers.BucketConfig{{
 			Name: "session-bucket", Region: sessionRegion,
 			Public: false, AccountID: auth.TestSessionAccount,

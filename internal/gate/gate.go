@@ -108,6 +108,10 @@ type Config struct {
 	// is what keeps two gates minting in the same millisecond apart.
 	NodeID config.NodeID
 
+	// EpochDir is the gate's node directory, which holds its epoch ceiling
+	// file. Required.
+	EpochDir string
+
 	RS RS
 
 	// Buckets are the config-defined buckets.

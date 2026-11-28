@@ -176,7 +176,7 @@ func startRealMetaHost(b *testing.B, forced bool) *realMetaHost {
 	}
 	awaitRealMetaReady(b, cfg.Hosts[0].AdminPort)
 
-	epochs, err := handlers.NewEpochMinterWith(1, mc, handlers.EpochMinterOptions{ReserveEveryCall: forced})
+	epochs, err := handlers.NewEpochMinterWith(1, mc, handlers.EpochMinterOptions{Dir: b.TempDir(), ReserveEveryCall: forced})
 	if err != nil {
 		b.Fatal(err)
 	}

@@ -546,8 +546,8 @@ func (c *Config) validateTopology() error {
 				}
 			}
 			if n.Role == RoleGate {
-				// A gate keeps nothing on disk, so a data_dir on one is a
-				// misunderstanding rather than something to ignore.
+				// A gate keeps only its epoch ceiling file, under the host
+				// root, so a data_dir on one is refused rather than ignored.
 				if n.DataDir != "" {
 					return fmt.Errorf("gate node %d must not set data_dir", n.ID)
 				}

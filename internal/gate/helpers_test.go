@@ -132,6 +132,9 @@ func newTestGate(t *testing.T, cfg Config) *Server {
 	if cfg.NodeID == 0 {
 		cfg.NodeID = 1
 	}
+	if cfg.EpochDir == "" {
+		cfg.EpochDir = t.TempDir()
+	}
 	s, err := New(cfg)
 	require.NoError(t, err)
 	return s

@@ -100,26 +100,36 @@ func TestS7_ARestartBehindTheClockCannotReuseTheEpochOfAnAbortedIntent(t *testin
 	g.requireBody("lock", body2)
 }
 
-// A release without a ceiling can leave a deleted: row that names an epoch
-// of this gate ahead of its clock. The upgraded gate starts with no row and
-// writes another key, the clock reaches the row's epoch, and the reclaim of
-// the row pauses across the first recreate of its key. The recreate reads back.
+// legacyEpoch is an epoch an earlier release minted for this gate's node at
+// ms with sequence zero: no bit 63, then milliseconds, node and sequence.
+func legacyEpoch(ms int64) uint64 { return uint64(ms)<<20 | 99<<10 }
+
+// putLegacyTombstone stores a deleted: row an earlier release wrote for key,
+// naming epoch and the key's owners.
+func (g *intentGate) putLegacyTombstone(key string, epoch uint64, deletedAt time.Time) {
+	g.t.Helper()
+	owners := g.owners(key)
+	var row bytes.Buffer
+	require.NoError(g.t, gob.NewEncoder(&row).Encode(handlers.DeletedObjectInfo{
+		Bucket: "bkt", Key: key, ObjectHash: model.ObjectHash("bkt", key), DeletedAt: deletedAt.Unix(),
+		WriteEpoch: epoch, DataShardNodes: owners[:2], ParityNodes: owners[2:],
+	}))
+	require.NoError(g.t, g.store.Put(context.Background(),
+		handlers.TableKey(model.TableObjects, handlers.DeletedObjectPrefix+"bkt/"+key), row.Bytes()))
+}
+
+// An earlier release can leave a deleted: row that names an epoch of this
+// gate's node ahead of its clock. The upgraded gate starts with no row and
+// writes another key, the clock reaches the row's millisecond, and the
+// reclaim of the row pauses across the first recreate of its key. The
+// recreate's epoch differs from the row's, so the recreate reads back.
 // Verifies: ADR-0003:S7, ADR-0003:S11.
-func TestS7_AnUpgradedGateStartsAboveALegacyTombstoneThatLeadsItsClock(t *testing.T) {
+func TestS7_AnUpgradedGatesRecreateSurvivesALegacyTombstoneThatLeadsItsClock(t *testing.T) {
 	g := newIntentGate(t)
 	clock := &testClock{now: time.Now()}
 	g.restart(clock.Now)
 	lead := clock.Now().Add(time.Second)
-	// Milliseconds, then the node, then a zero sequence: the epoch layout.
-	legacy := uint64(lead.UnixMilli())<<20 | 99<<10
-	owners := g.owners("lock")
-	var row bytes.Buffer
-	require.NoError(t, gob.NewEncoder(&row).Encode(handlers.DeletedObjectInfo{
-		Bucket: "bkt", Key: "lock", ObjectHash: model.ObjectHash("bkt", "lock"), DeletedAt: clock.Now().Unix(),
-		WriteEpoch: legacy, DataShardNodes: owners[:2], ParityNodes: owners[2:],
-	}))
-	require.NoError(t, g.store.Put(context.Background(),
-		handlers.TableKey(model.TableObjects, handlers.DeletedObjectPrefix+"bkt/lock"), row.Bytes()))
+	g.putLegacyTombstone("lock", legacyEpoch(lead.UnixMilli()), clock.Now())
 
 	g.mustPut("other", body1)
 	clock.set(lead)
@@ -128,6 +138,90 @@ func TestS7_AnUpgradedGateStartsAboveALegacyTombstoneThatLeadsItsClock(t *testin
 	passed := g.passInBackground()
 	<-reached
 
+	g.mustPut("lock", body2)
+	resume()
+	require.NoError(t, <-passed)
+
+	g.requireBody("lock", body2)
+}
+
+// A legacy object whose placement epoch leads the gate's clock is deleted
+// after the gate starts, with a shard node down, so the delete leaves a
+// tombstone naming that epoch. The reclaim sees no placement and pauses; the
+// recreate at the tombstone's millisecond answers 200; the reclaim resumes,
+// and the recreate reads back.
+// Verifies: ADR-0003:S7, ADR-0003:S11.
+func TestS7_ATombstoneWrittenAfterStartForALegacyObjectSparesTheRecreate(t *testing.T) {
+	g := newIntentGate(t)
+	clock := &testClock{now: time.Now()}
+	g.restart(clock.Now)
+	g.mustPut("other", body1)
+
+	g.mustPut("lock", body1)
+	lead := clock.Now().Add(time.Second)
+	legacy := legacyEpoch(lead.UnixMilli())
+	hash := model.ObjectHash("bkt", "lock")
+	liveKey := handlers.TableKey(model.TableObjects, string(hash[:]))
+	raw, err := g.store.Get(context.Background(), liveKey)
+	require.NoError(t, err)
+	place, err := handlers.DecodePlacement(raw)
+	require.NoError(t, err)
+	place.WriteEpoch = legacy
+	raw, err = handlers.EncodePlacement(place)
+	require.NoError(t, err)
+	require.NoError(t, g.store.Put(context.Background(), liveKey, raw))
+
+	g.rb.setDown(g.owners("lock")[0], true)
+	rr := g.serve(handlers.DeleteObject(g.store, g.rb, g.cache, g.cfg), http.MethodDelete, "lock", nil, nil)
+	require.Equal(t, http.StatusNoContent, rr.Code, "delete: %s", rr.Body.String())
+	g.rb.setDown(g.owners("lock")[0], false)
+	tombstone := handlers.TableKey(model.TableObjects, handlers.DeletedObjectKey("bkt", "lock", hash, legacy))
+	_, err = g.store.Get(context.Background(), tombstone)
+	require.NoError(t, err, "setup: the delete must leave a tombstone naming the legacy epoch")
+
+	clock.set(lead)
+	reached, resume := g.pauseAt("delete")
+	defer resume()
+	passed := g.passInBackground()
+	<-reached
+
+	g.mustPut("lock", body2)
+	resume()
+	require.NoError(t, <-passed)
+
+	g.requireBody("lock", body2)
+}
+
+// Two reapers reclaim one legacy tombstone. The first sees no placement and
+// pauses before its shard deletes; the second reclaims the row. The gate then
+// recreates the key at the tombstone's millisecond, and the first reaper
+// resumes. The recreate reads back.
+// Verifies: ADR-0003:S7, ADR-0003:S11.
+func TestS7_TwoReapersOfALegacyTombstoneSpareTheRecreate(t *testing.T) {
+	g := newIntentGate(t)
+	clock := &testClock{now: time.Now()}
+	g.restart(clock.Now)
+	lead := clock.Now().Add(time.Second)
+	legacy := legacyEpoch(lead.UnixMilli())
+	g.putLegacyTombstone("lock", legacy, clock.Now())
+	g.mustPut("other", body1)
+
+	other, err := New(Config{
+		Meta: g.rm, Blob: &reaperBlob{Client: g.bc}, Workers: 1, PageSize: 2,
+		IntentMaxAge: testIntentAge, Now: g.clock.Now,
+	})
+	require.NoError(t, err)
+
+	reached, resume := g.pauseAt("delete")
+	defer resume()
+	passed := g.passInBackground()
+	<-reached
+	require.NoError(t, other.Pass(context.Background()))
+	_, err = g.store.Get(context.Background(),
+		handlers.TableKey(model.TableObjects, handlers.DeletedObjectPrefix+"bkt/lock"))
+	require.ErrorIs(t, err, meta.ErrNotFound, "setup: the second reaper must remove the row")
+
+	clock.set(lead)
 	g.mustPut("lock", body2)
 	resume()
 	require.NoError(t, <-passed)

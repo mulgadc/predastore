@@ -51,7 +51,7 @@ const (
 
 // orphanEpoch is larger than any epoch the gate mints, so committing it
 // demotes whatever generation the placement record names.
-const orphanEpoch uint64 = 0x7fffffffffffff00
+const orphanEpoch uint64 = 0xffffffffffffff00
 
 // gateNodeID sources the resolver: any node in the configuration will do, and
 // the gate is the one that dials without being dialed.
