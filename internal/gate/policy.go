@@ -9,6 +9,7 @@ import (
 	"github.com/mulgadc/bluebottle/pkg/iampolicy"
 	"github.com/mulgadc/predastore/internal/gate/auth"
 	"github.com/mulgadc/predastore/internal/gate/model"
+	"github.com/mulgadc/predastore/s3api"
 )
 
 // bucketAccessAllowed enforces the S3 default-deny ownership invariant on top
@@ -39,6 +40,35 @@ func bucketAccessAllowed(method, callerAccountID string, meta *model.BucketMetad
 // mapping below and a principal holding only s3:PutObject could empty a bucket.
 func isBulkDelete(r *http.Request, key string) bool {
 	return r.Method == http.MethodPost && key == "" && r.URL.Query().Has("delete")
+}
+
+// objectPutRoutes are the object-scope PUT routes in dispatch order.
+var objectPutRoutes = func() []s3api.Route {
+	var out []s3api.Route
+	for _, route := range s3api.Routes() {
+		if route.Scope == s3api.ScopeObject && route.Method == http.MethodPut {
+			out = append(out, route)
+		}
+	}
+	return out
+}()
+
+// needsIfMatchRead reports whether a request is a PutObject, as the router
+// selects it, that carries If-Match. Copies and part uploads are not.
+func needsIfMatchRead(r *http.Request) bool {
+	if r.Method != http.MethodPut {
+		return false
+	}
+	if _, ok := r.Header["If-Match"]; !ok {
+		return false
+	}
+	query := r.URL.Query()
+	for _, route := range objectPutRoutes {
+		if route.Selects(r, query) {
+			return route.ID == "PutObject"
+		}
+	}
+	return false
 }
 
 // bucketSubResourceActions maps each served bucket sub-resource to the IAM

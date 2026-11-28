@@ -404,6 +404,9 @@ func (s *Server) sigV4AuthMiddleware(next http.Handler) http.Handler {
 		if key != "" && !s.copySourceReadable(w, r, credResult, endpoint, keys) {
 			return
 		}
+		if key != "" && !ifMatchReadable(w, r, credResult, endpoint, keys, bucket, key) {
+			return
+		}
 
 		ctx := context.WithValue(r.Context(), auth.ContextKeyAccessKeyID, accessKey)
 		ctx = context.WithValue(ctx, auth.ContextKeyAccountID, credResult.AccountID)
@@ -466,6 +469,29 @@ func (s *Server) copySourceReadable(w http.ResponseWriter, r *http.Request, cred
 	}
 	return cred.SkipPolicyCheck || meta.AccountID == "" || meta.AccountID == cred.AccountID ||
 		s.accountActive(w, r, meta.AccountID, true)
+}
+
+// ifMatchReadable authorizes the read an If-Match PutObject reveals, as AWS
+// does: s3:GetObject on the destination, under identity and endpoint policy.
+// It runs before the handler, so a refusal shows nothing of the key.
+func ifMatchReadable(w http.ResponseWriter, r *http.Request, cred *auth.CredentialResult,
+	endpoint endpointIdentity, keys iampolicy.ConditionKeys, bucket, key string) bool {
+	if !needsIfMatchRead(r) {
+		return true
+	}
+	const action = "s3:GetObject"
+	resource := s3Resource(bucket, key)
+	if !cred.SkipPolicyCheck && iampolicy.EvaluateWithKeys(action, resource, cred.PolicyDocuments, keys) != iampolicy.Allow {
+		slog.DebugContext(r.Context(), "S3 If-Match read denied by policy",
+			"action", action, "resource", resource, "accountID", cred.AccountID)
+		handlers.WriteS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied")
+		return false
+	}
+	if !endpoint.permits(r.Context(), action, resource, keys) {
+		handlers.WriteS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied")
+		return false
+	}
+	return true
 }
 
 // restoreTransferEncoding puts back the Transfer-Encoding header net/http moves
