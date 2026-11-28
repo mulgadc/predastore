@@ -246,6 +246,7 @@ The meta replicas are a plain key-value store. The table taxonomy is the gate's 
 | `objects/deleted:<bucket>/<key>`, `objects/deleted:#<hex object hash>/<bucket>/<key>` | gob `DeletedObjectInfo` | Delete record of a failed shard delete from N-1. N-1 writes and reads only these rows. N reads them and does not write them |
 | `objects/part:<uploadID>:<part>` | gob `ObjectToShardNodes` | Placement of an in-flight multipart part |
 | `intents/<32-byte object hash><8-byte big-endian epoch>` | JSON `Intent` | The obligation of one conditional write, until every node that can hold its shards has answered. See §8, *The write intent* |
+| `epochceiling/<decimal gate node id>` | decimal milliseconds | The highest millisecond at which that gate may issue a write epoch. Only that gate writes the row. See §8, *PUT* |
 | `buckets/<name>` | gob `BucketMetadata` | Ownership, region, public flag |
 | `multipart/<uploadID>` | gob `UploadMetadata` | The upload itself |
 | `parts/<uploadID>:<part>` | gob `PartMetadata` | One uploaded part, zero-padded to 5 digits so scans sort |
@@ -559,6 +560,16 @@ The gate authenticates, resolves the bucket, unwraps `aws-chunked` framing if th
 Every PUT mints a **write epoch**: 44 bits of milliseconds since 1970, 10 bits of gate node id and a 10-bit per-millisecond sequence, with zero reserved as invalid. It is stamped on every shard of the stripe and into the placement record, so the record names one generation and a shard either belongs to it or does not.
 
 It is compared only for equality, so uniqueness is the one property the shard path needs — an epoch that repeated for a key would let a surviving shard of an older write be accepted as current. The node id is what makes that structural rather than probabilistic: two gates minting in the same millisecond cannot collide. The minter never returns a value at or below one it has already returned, so a clock that steps backwards costs sequence numbers rather than safety.
+
+**The epoch ceiling.** The minter's position is in memory, so a gate that restarts behind its clock could issue an epoch that it issued before the restart. A reused epoch lets a tombstone reclaim or an aborted intent remove a later write. The minter therefore keeps a ceiling in meta: the highest millisecond at which it may issue an epoch without a further write. The row is in the `epochceiling` table, keyed by the gate node id.
+
+Before the minter issues an epoch above the ceiling, it raises the ceiling to that millisecond plus a window of 5 s. It uses a `CommandTxn` that checks that the row holds the value that the minter last read or wrote, and it issues the epoch only after the transaction applies. Every epoch that a gate has issued is thus at or below its stored ceiling.
+
+- **Start.** The first epoch after a start reads the row with `LeaderGet`, and its millisecond is the larger of the clock and the ceiling plus one. A gate with no row pages the `deleted-epoch:`, `deleted:` and `intents/` rows with `LeaderScanFrom`, takes the largest epoch of its own node that any row names, and starts above it.
+- **Failure.** A refused or unknown reservation, or a failed read of the row, issues no epoch. `PutObject`, `CopyObject`, `UploadPart`, `CompleteMultipartUpload` and the delete marker of `DeleteObject` then answer `503 SlowDown` and write nothing. The next call reads the row again.
+- **Mismatch.** The row moved, which an unknown outcome of the gate's own transaction explains. The minter adopts the larger of the stored ceiling and its own, and tries once more.
+- **Rate and lead.** A gate that writes continuously sends one reservation each 5 s. Each restart before the clock reaches the ceiling can add up to 5,001 ms of lead over the clock, and `LastModified` shows that lead until the clock catches up. Every reservation whose ceiling leads the clock by more than 5,001 ms logs that ceiling.
+- **Recovery.** A restore of a meta backup lowers every ceiling. Before any gate starts again, its clock must pass the larger of the largest ceiling that any gate logged and the moment that the last gate stopped plus 5,001 ms.
 
 The milliseconds are the object's `LastModified` on every surface that serves one, which is why the record spends its eight bytes here rather than on entropy plus a separate modification time. A version 1 record's epoch is random and carries no time; those objects report the zero date, and always will.
 
