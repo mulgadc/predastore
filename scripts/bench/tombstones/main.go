@@ -9,8 +9,8 @@
 //	prefix=deleted: bucket=b key=k epoch=7
 //	rows=1
 //
-// The exit status is 1 when the scan could not be answered, so "no rows" and
-// "could not ask" are never the same output.
+// The exit status is 1 when the scan could not be answered or a row does not
+// decode, so "no rows" and "could not read every row" are never the same output.
 package main
 
 import (
@@ -20,7 +20,6 @@ import (
 	"encoding/gob"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"time"
 
@@ -52,9 +51,9 @@ func (t tombstone) String() string {
 }
 
 // listTombstones pages through every tombstone prefix the reaper reads. A row
-// that does not decode is reported by its key, because a row the reaper skips
-// is still a row the cluster holds.
-func listTombstones(ctx context.Context, s scanner, pageSize int, undecodable io.Writer) ([]tombstone, error) {
+// that does not decode fails the listing, because it can be the row a caller
+// looks for, and its absence from the output would read as a reclaim.
+func listTombstones(ctx context.Context, s scanner, pageSize int) ([]tombstone, error) {
 	var out []tombstone
 	for _, rowPrefix := range []string{handlers.DeletedObjectPrefix, handlers.DeletedEpochPrefix} {
 		prefix := handlers.TableKey(model.TableObjects, rowPrefix)
@@ -68,8 +67,7 @@ func listTombstones(ctx context.Context, s scanner, pageSize int, undecodable io
 				cursor = item.Key
 				var info handlers.DeletedObjectInfo
 				if err := gob.NewDecoder(bytes.NewReader(item.Value)).Decode(&info); err != nil {
-					_, _ = fmt.Fprintf(undecodable, "undecodable key=%q err=%q\n", item.Key, err)
-					continue
+					return nil, fmt.Errorf("undecodable tombstone key=%q: %w", item.Key, err)
 				}
 				out = append(out, tombstone{Prefix: rowPrefix, Info: info})
 			}
@@ -120,7 +118,7 @@ func run(ctx context.Context, cfg *predastore.Config, roots *x509.CertPool) erro
 		return fmt.Errorf("create meta client: %w", err)
 	}
 
-	rows, err := listTombstones(ctx, cli, 256, os.Stderr)
+	rows, err := listTombstones(ctx, cli, 256)
 	if err != nil {
 		return err
 	}

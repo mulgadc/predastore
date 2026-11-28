@@ -1371,35 +1371,76 @@ upgrade_readback() {
         "$ok of $total acknowledged objects and versions read back with body and ETag through $gate $label"
 }
 
-# upgrade_tombstone_on_disk counts the meta stores that hold the legacy
-# tombstone of bucket/key. The cluster must be stopped: Badger locks its store.
-upgrade_tombstone_on_disk() {
-    local bucket="$1" key="$2" host node dir held=0
+# upgrade_dump writes the dump of one stopped node's Badger store to a file,
+# and returns 1 when the store is missing or cannot be read. The callers below
+# run in a command substitution, so each failure is returned, not exited.
+upgrade_dump() {
+    local mode="$1" dir="$2" out="$3"
+    if [ ! -d "$dir" ]; then
+        echo "upgrade: the $mode store $dir is missing" >&2
+        return 1
+    fi
+    if ! "$BADGER_PROBE" -mode "$mode" "$dir" > "$out" 2>>"$RUN_DIR/upgrade-errors.txt"; then
+        echo "upgrade: the $mode store $dir could not be dumped" >&2
+        return 1
+    fi
+}
+
+# upgrade_tombstone_epochs prints the epoch of the legacy tombstone of
+# bucket/key once per meta store that holds it, and returns 1 when a store
+# cannot be read or holds a tombstone of the key that does not decode.
+upgrade_tombstone_epochs() {
+    local bucket="$1" key="$2" host node dump="$WORK_DIR/upgrade-meta.dump" rows
     while read -r host node <&3; do
-        dir="$PREDA_DIR/$UPGRADE_CLUSTER/host-$host/node-$node/badger"
-        [ -d "$dir" ] || continue
-        if "$BADGER_PROBE" -mode meta "$dir" 2>>"$RUN_DIR/upgrade-errors.txt" \
-            | grep -F 'objects/deleted:' | grep -qF "/$bucket/$key  "; then
+        upgrade_dump meta "$PREDA_DIR/$UPGRADE_CLUSTER/host-$host/node-$node/badger" "$dump" || return 1
+        rows="$(grep -F 'objects/deleted:' "$dump" | grep -F "/$bucket/$key  " || true)"
+        [ -n "$rows" ] || continue
+        if grep -qF 'tombstone undecodable' <<< "$rows"; then
+            echo "upgrade: meta node $node holds a tombstone of $bucket/$key that does not decode" >&2
+            return 1
+        fi
+        grep -F "tombstone bucket=$bucket key=$key epoch=" <<< "$rows" | sed 's/.* epoch=//' || true
+    done 3< <(meta_nodes "$UPGRADE_CONFIG")
+}
+
+# upgrade_intents_on_disk counts the meta stores that still hold a write intent
+# for bucket/key. The cluster must be stopped: Badger locks its store.
+upgrade_intents_on_disk() {
+    local bucket="$1" key="$2" hash host node held=0 dump="$WORK_DIR/upgrade-meta.dump"
+    hash="$(printf '%s' "$bucket/$key" | sha256sum | awk '{ print $1 }')"
+    while read -r host node <&3; do
+        upgrade_dump meta "$PREDA_DIR/$UPGRADE_CLUSTER/host-$host/node-$node/badger" "$dump" || return 1
+        if grep -qF "intents/<$hash" "$dump"; then
             held=$(( held + 1 ))
         fi
     done 3< <(meta_nodes "$UPGRADE_CONFIG")
     echo "$held"
 }
 
-# upgrade_intents_on_disk counts the meta stores that still hold a write intent
-# for bucket/key. The cluster must be stopped: Badger locks its store.
-upgrade_intents_on_disk() {
-    local bucket="$1" key="$2" hash host node dir held=0
-    hash="$(printf '%s' "$bucket/$key" | sha256sum | awk '{ print $1 }')"
-    while read -r host node <&3; do
-        dir="$PREDA_DIR/$UPGRADE_CLUSTER/host-$host/node-$node/badger"
-        [ -d "$dir" ] || continue
-        if "$BADGER_PROBE" -mode meta "$dir" 2>>"$RUN_DIR/upgrade-errors.txt" \
-            | grep -qF "intents/<$hash"; then
-            held=$(( held + 1 ))
-        fi
-    done 3< <(meta_nodes "$UPGRADE_CONFIG")
-    echo "$held"
+# upgrade_shards_on_host prints "<node> <index>" for every shard of bucket/key
+# that the placement puts on host, handoff excluded.
+upgrade_shards_on_host() {
+    local bucket="$1" key="$2" host="$3" placed
+    placed="$("$SHARD_PROBE" -config "$UPGRADE_CONFIG" -bucket "$bucket" -key "$key")" || return 1
+    awk -v h="host=$host" '$2 != "role=handoff" && $4 == h {
+        sub(/^node=/, "", $3); sub(/^shard=/, "", $1); print $3, $1 }' <<< "$placed"
+}
+
+# upgrade_shard_rows prints each row that a stopped blob node on host holds for
+# a shard of bucket/key at epoch: live, prepared or retained.
+upgrade_shard_rows() {
+    local bucket="$1" key="$2" host="$3" epoch="$4" hash node index placed dump="$WORK_DIR/upgrade-blob.dump"
+    hash="$(printf '%s' "$bucket/$key" | sha256sum | awk '{ print substr($1, 1, 16) }')"
+    placed="$(upgrade_shards_on_host "$bucket" "$key" "$host")" || return 1
+    if [ -z "$placed" ]; then
+        echo "upgrade: the placement of $bucket/$key puts no shard on host $host" >&2
+        return 1
+    fi
+    while read -r node index <&3; do
+        upgrade_dump blob "$PREDA_DIR/$UPGRADE_CLUSTER/host-$host/node-$node/db" "$dump" || return 1
+        grep -E "^(shard|prep|retain) +key=$hash\.\. index=$index  epoch=$epoch " "$dump" \
+            | sed "s/^/node=$node /" || true
+    done 3<<< "$placed"
 }
 
 # cond_put sends PutObject with If-None-Match: * and prints "200 <etag>",
@@ -1509,11 +1550,27 @@ run_upgrade() {
     log "upgrade: stopping every node, with host $victim still down"
     stop_clusters
 
-    held="$(upgrade_tombstone_on_disk "$UPGRADE_PLAIN" "$doomed")"
+    local epochs tomb_epoch legacy_rows
+    epochs="$(upgrade_tombstone_epochs "$UPGRADE_PLAIN" "$doomed")" \
+        || fail "upgrade: the meta stores could not be inspected for the tombstone of $doomed"
+    held="$(grep -c . <<< "$epochs" || true)"
     upgrade_check "$([ "$held" -gt 0 ] && echo true || echo false)" \
         "the stopped cluster holds the legacy tombstone of $doomed in $held meta store(s)"
     [ "$held" -gt 0 ] \
         || fail "upgrade: no legacy tombstone survived to the upgrade, so the reclaim check would test nothing"
+    [ "$(sort -u <<< "$epochs" | grep -c .)" -eq 1 ] \
+        || fail "upgrade: the meta stores disagree on the epoch of the tombstone of $doomed: $(sort -u <<< "$epochs" | tr '\n' ' ')"
+    tomb_epoch="$(head -1 <<< "$epochs")"
+    grep -qxE '[0-9a-f]{16}' <<< "$tomb_epoch" \
+        || fail "upgrade: the tombstone of $doomed names no epoch: '$tomb_epoch'"
+
+    # The host that was down for the delete still holds its shard, at the epoch
+    # the tombstone owes. That shard is what the reaper must reclaim.
+    legacy_rows="$(upgrade_shard_rows "$UPGRADE_PLAIN" "$doomed" "$victim" "$tomb_epoch")" \
+        || fail "upgrade: the blob stores of host $victim could not be inspected before the upgrade"
+    printf '%s\n' "$legacy_rows" > "$RUN_DIR/upgrade-legacy-shards.txt"
+    upgrade_check "$(grep -q 'shard  key=' <<< "$legacy_rows" && echo true || echo false)" \
+        "host $victim holds the legacy shard of $doomed at the tombstone's epoch $tomb_epoch before the upgrade"
 
     log "upgrade: starting every node on $(git -C "$REPO_DIR" rev-parse --short HEAD)"
     "$SCRIPTS_DIR/start.sh" -w "$UPGRADE_CLUSTER"
@@ -1581,7 +1638,13 @@ run_upgrade() {
     upgrade_save_logs 2-upgraded
     log "upgrade: restarting every node"
     stop_clusters
-    held="$(upgrade_intents_on_disk "$UPGRADE_PLAIN" "$cond_key")"
+    legacy_rows="$(upgrade_shard_rows "$UPGRADE_PLAIN" "$doomed" "$victim" "$tomb_epoch")" \
+        || fail "upgrade: the blob stores of host $victim could not be inspected after the reclaim"
+    printf '%s\n' "$legacy_rows" > "$RUN_DIR/upgrade-reclaimed-shards.txt"
+    upgrade_check "$([ -z "$legacy_rows" ] && echo true || echo false)" \
+        "host $victim holds no shard of $doomed at epoch $tomb_epoch after the reclaim"
+    held="$(upgrade_intents_on_disk "$UPGRADE_PLAIN" "$cond_key")" \
+        || fail "upgrade: the meta stores could not be inspected for write intents of $cond_key"
     cond_check "$([ "$held" -eq 0 ] && echo true || echo false)" \
         "$held meta store(s) hold a write intent for $cond_key before the restart, want 0"
     "$SCRIPTS_DIR/start.sh" -w "$UPGRADE_CLUSTER"
@@ -1600,7 +1663,8 @@ run_upgrade() {
     upgrade_save_logs 3-restarted
     log "upgrade: stopping $UPGRADE_CLUSTER"
     stop_clusters
-    held="$(upgrade_intents_on_disk "$UPGRADE_PLAIN" "$cond_key")"
+    held="$(upgrade_intents_on_disk "$UPGRADE_PLAIN" "$cond_key")" \
+        || fail "upgrade: the meta stores could not be inspected for write intents of $cond_key"
     cond_check "$([ "$held" -eq 0 ] && echo true || echo false)" \
         "$held meta store(s) hold a write intent for $cond_key after the restart, want 0"
 

@@ -70,13 +70,11 @@ func TestListTombstonesReadsBothPrefixes(t *testing.T) {
 		handlers.TableKey(model.TableObjects, string(hash[:])): []byte("placement"),
 	}}
 
-	var bad bytes.Buffer
-	rows, err := listTombstones(context.Background(), f, 16, &bad)
+	rows, err := listTombstones(context.Background(), f, 16)
 	require.NoError(t, err)
 	require.Len(t, rows, 2)
 	assert.Equal(t, "prefix=deleted: bucket=b key=legacy epoch=3", rows[0].String())
 	assert.Equal(t, "prefix=deleted-epoch: bucket=b key=scoped epoch=9", rows[1].String())
-	assert.Empty(t, bad.String())
 }
 
 // A page that comes back full means there may be more, so the listing must
@@ -88,7 +86,7 @@ func TestListTombstonesPagesPastAFullPage(t *testing.T) {
 			handlers.DeletedObjectInfo{Bucket: "b", Key: k, WriteEpoch: 1})
 	}
 
-	rows, err := listTombstones(context.Background(), f, 2, &bytes.Buffer{})
+	rows, err := listTombstones(context.Background(), f, 2)
 	require.NoError(t, err)
 	got := make([]string, 0, len(rows))
 	for _, r := range rows {
@@ -97,17 +95,19 @@ func TestListTombstonesPagesPastAFullPage(t *testing.T) {
 	assert.Equal(t, []string{"a", "b", "c", "d", "e"}, got)
 }
 
-// A row the reaper cannot decode is still held by the cluster, so it is named
-// on the side channel instead of disappearing from the output.
-func TestListTombstonesReportsUndecodableRows(t *testing.T) {
-	key := handlers.TableKey(model.TableObjects, handlers.DeletedEpochPrefix+"junk")
-	f := &fakeMeta{rows: map[string][]byte{key: []byte("not gob")}}
+// A row the probe cannot decode is still held by the cluster and can be the
+// row the caller waits on, so it fails the listing rather than drop out of it.
+func TestListTombstonesFailsOnAnUndecodableRow(t *testing.T) {
+	hash := model.ObjectHash("b", "good")
+	f := &fakeMeta{rows: map[string][]byte{
+		handlers.TableKey(model.TableObjects, handlers.DeletedEpochPrefix+"junk"): []byte("not gob"),
+		handlers.TableKey(model.TableObjects, handlers.DeletedObjectKey("b", "good", hash, 9)): encodeInfo(t,
+			handlers.DeletedObjectInfo{Bucket: "b", Key: "good", ObjectHash: hash, WriteEpoch: 9}),
+	}}
 
-	var bad bytes.Buffer
-	rows, err := listTombstones(context.Background(), f, 16, &bad)
-	require.NoError(t, err)
-	assert.Empty(t, rows)
-	assert.Contains(t, bad.String(), "junk")
+	rows, err := listTombstones(context.Background(), f, 16)
+	require.ErrorContains(t, err, "junk")
+	assert.Nil(t, rows)
 }
 
 // A scan that fails must fail the listing, or an unreachable cluster would
@@ -115,7 +115,7 @@ func TestListTombstonesReportsUndecodableRows(t *testing.T) {
 func TestListTombstonesFailsWhenTheScanFails(t *testing.T) {
 	f := &fakeMeta{err: errors.New("no replica answered")}
 
-	_, err := listTombstones(context.Background(), f, 16, &bytes.Buffer{})
+	_, err := listTombstones(context.Background(), f, 16)
 	require.Error(t, err)
 	assert.Equal(t, 1, f.calls)
 }
