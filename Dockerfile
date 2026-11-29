@@ -9,7 +9,7 @@
 
 # Base images are pinned by digest so a rebuild of the same commit gets the
 # same bytes; Dependabot bumps the tag and digest together.
-FROM golang:1.27.4-trixie@sha256:f18c3d73a184fb0582828510722e723b63a93f7188d11dd223d9be6f6880e65d AS builder
+FROM golang:1.27.4-trixie@sha256:430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee AS builder
 
 # GOFIPS140 is a build-time contract, not a preference. bluebottle/pkg/fipsboot
 # is a blank import in cmd/s3d, and its init() panics unless the binary was
@@ -44,7 +44,7 @@ RUN out="$(/out/s3d -h 2>&1 || true)"; \
     esac
 
 
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS runtime
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 
 # openssl generates the TLS identity and the at-rest key on first start; curl
 # backs the healthcheck below. Both could go once s3d grows subcommands for
