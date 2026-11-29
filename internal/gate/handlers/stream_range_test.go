@@ -200,16 +200,24 @@ type cancelBlob struct {
 
 	hold      func(blob.GetRequest) bool
 	fail      func(blob.GetRequest) bool
+	held      chan struct{}
 	cancelled atomic.Bool
 }
 
 func (b *cancelBlob) Get(ctx context.Context, node config.NodeID, req blob.GetRequest) (io.ReadCloser, error) {
 	if b.hold(req) {
+		close(b.held)
 		<-ctx.Done()
 		b.cancelled.Store(true)
 		return nil, ctx.Err()
 	}
 	if b.fail(req) {
+		// A failure waits for the held read to start, so its cancellation
+		// is of a read in flight, not of one that never began.
+		select {
+		case <-b.held:
+		case <-ctx.Done():
+		}
 		return nil, errors.New("shard read refused")
 	}
 	return b.fakeBlob.Get(ctx, node, req)
@@ -237,6 +245,7 @@ func TestConcurrentPiecesFailBeforeAnyByte(t *testing.T) {
 		fail: func(r blob.GetRequest) bool {
 			return sameRange(r, second) || r.Index == 2 || r.RangeStart < 0
 		},
+		held: make(chan struct{}),
 	}
 
 	req := objectRequest(http.MethodGet, "k", "")
