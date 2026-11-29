@@ -23,6 +23,7 @@ type logStore struct {
 
 	batch       uint64
 	deleteRange func(from, to uint64) error
+	beforeStore func()
 }
 
 // openLogStore opens the raft log without syncing bolt's freelist. Synced, the
@@ -63,4 +64,15 @@ func (s *logStore) DeleteRange(from, to uint64) error {
 		}
 	}
 	return nil
+}
+
+func (s *logStore) StoreLog(log *raft.Log) error {
+	return s.StoreLogs([]*raft.Log{log})
+}
+
+func (s *logStore) StoreLogs(logs []*raft.Log) error {
+	if s.beforeStore != nil {
+		s.beforeStore()
+	}
+	return s.BoltStore.StoreLogs(logs)
 }
