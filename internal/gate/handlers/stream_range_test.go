@@ -162,31 +162,6 @@ func TestConcurrentPiecesFallBackBeforeAnyByte(t *testing.T) {
 	}
 }
 
-// The short last stripe is where a range of a few bytes spans three pieces.
-// It keeps the sequential path, and returns the same bytes either way.
-func TestConcurrentPiecesAtTheShortLastStripe(t *testing.T) {
-	t.Parallel()
-
-	const size = 2*streamBlockSize + 2 // shard size streamBlockSize + 1
-	f := newWriteFixture(2, 1)
-	body := publishedObject(t, f, size)
-	lay := newLayout(2, size, streamBlockSize)
-	start, end := int64(2*streamBlockSize-1), int64(2*streamBlockSize+1)
-	require.Len(t, lay.pieces(start, end), 3)
-
-	for _, stream := range []bool{false, true} {
-		cfg := f.cfg
-		cfg.StreamRangeReads = stream
-		req := objectRequest(http.MethodGet, "k", "")
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-		w := httptest.NewRecorder()
-		GetObject(f.mc, f.bc, f.ring, testCache(), cfg).ServeHTTP(w, req)
-
-		require.Equal(t, http.StatusPartialContent, w.Code, "stream=%v", stream)
-		assert.Equal(t, body[start:end+1], w.Body.Bytes(), "stream=%v", stream)
-	}
-}
-
 // Every range shape, with the toggle off and on, returns the object's bytes.
 func TestRangedReadsAgreeWithTheToggleOnAndOff(t *testing.T) {
 	t.Parallel()
@@ -215,5 +190,104 @@ func TestRangedReadsAgreeWithTheToggleOnAndOff(t *testing.T) {
 				require.Equal(t, body[r[0]:r[1]+1], w.Body.Bytes(), "size %d range %v stream=%v", size, r, stream)
 			}
 		}
+	}
+}
+
+// cancelBlob holds one exact request until its context ends, and fails the
+// requests a predicate names.
+type cancelBlob struct {
+	*fakeBlob
+
+	hold      func(blob.GetRequest) bool
+	fail      func(blob.GetRequest) bool
+	cancelled atomic.Bool
+}
+
+func (b *cancelBlob) Get(ctx context.Context, node config.NodeID, req blob.GetRequest) (io.ReadCloser, error) {
+	if b.hold(req) {
+		<-ctx.Done()
+		b.cancelled.Store(true)
+		return nil, ctx.Err()
+	}
+	if b.fail(req) {
+		return nil, errors.New("shard read refused")
+	}
+	return b.fakeBlob.Get(ctx, node, req)
+}
+
+var _ BlobClient = (*cancelBlob)(nil)
+
+// When one piece fails for good and the stripes cannot serve the range either,
+// the response is one 500 written before any body, and the piece still being
+// read is cancelled rather than left running.
+func TestConcurrentPiecesFailBeforeAnyByte(t *testing.T) {
+	t.Parallel()
+
+	f := newWriteFixture(2, 1)
+	f.cfg.StreamRangeReads = true
+	publishedObject(t, f, viperblockChunk)
+
+	half := int64((viperblockChunk + 1) / 2)
+	start, end := half-4096, half+4095
+	first, second := boundaryPieces(viperblockChunk, start, end)
+	bc := &cancelBlob{
+		fakeBlob: f.bc,
+		hold:     func(r blob.GetRequest) bool { return sameRange(r, first) },
+		// The second piece, all parity, and every whole-shard stripe open fail.
+		fail: func(r blob.GetRequest) bool {
+			return sameRange(r, second) || r.Index == 2 || r.RangeStart < 0
+		},
+	}
+
+	req := objectRequest(http.MethodGet, "k", "")
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	w := &headerCounter{ResponseRecorder: httptest.NewRecorder()}
+	GetObject(f.mc, bc, f.ring, testCache(), f.cfg).ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.Equal(t, 1, w.headers, "one status for the response")
+	assert.Contains(t, w.Body.String(), "InternalError")
+	assert.Eventually(t, bc.cancelled.Load, time.Second, 5*time.Millisecond,
+		"the first piece's read was not cancelled")
+}
+
+// A range of more than two pieces keeps the sequential path with the toggle
+// on: no later piece's read starts while the first is held.
+func TestThreePiecesAreReadOneAfterTheOther(t *testing.T) {
+	t.Parallel()
+
+	const size = 2*streamBlockSize + 2
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			t.Parallel()
+			f := newWriteFixture(2, 1)
+			f.cfg.StreamRangeReads = stream
+			body := publishedObject(t, f, size)
+			lay := newLayout(2, size, streamBlockSize)
+			start, end := int64(2*streamBlockSize-1), int64(2*streamBlockSize+1)
+			pieces := lay.pieces(start, end)
+			require.Len(t, pieces, 3)
+			asReq := func(p piece) blob.GetRequest {
+				return blob.GetRequest{Index: uint32(p.shard), RangeStart: p.at, RangeEnd: p.at + p.length - 1} //nolint:gosec // G115: two shards.
+			}
+			bc := &pieceHoldBlob{
+				fakeBlob: f.bc,
+				hold:     func(r blob.GetRequest) bool { return sameRange(r, asReq(pieces[0])) },
+				wait: func(r blob.GetRequest) bool {
+					return sameRange(r, asReq(pieces[1])) || sameRange(r, asReq(pieces[2]))
+				},
+				started: make(chan struct{}),
+				timeout: 300 * time.Millisecond,
+			}
+
+			req := objectRequest(http.MethodGet, "k", "")
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+			w := httptest.NewRecorder()
+			GetObject(f.mc, bc, f.ring, testCache(), f.cfg).ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusPartialContent, w.Code)
+			assert.Equal(t, body[start:end+1], w.Body.Bytes())
+			assert.False(t, bc.overlapped.Load(), "a later piece started while the first was held")
+		})
 	}
 }

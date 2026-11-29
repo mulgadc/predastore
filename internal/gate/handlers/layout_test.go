@@ -167,39 +167,45 @@ func TestJoinRefusesAShortShard(t *testing.T) {
 func TestRangedReadsAgreeWithTheWholeObject(t *testing.T) {
 	t.Parallel()
 
-	const size = 3*streamBlockSize + 7919
-	f := newWriteFixture(2, 1)
-	body := randomBytes(t, size)
-
-	ctx := context.Background()
-	objectHash := model.ObjectHash("b", "k")
-	place, _, err := f.write(ctx, objectHash, bytes.NewReader(body), size)
-	require.NoError(t, err)
-	f.publish(t, objectHash, place)
-
-	ranges := []struct{ start, end int64 }{
-		{0, 0},
-		{0, 1023},
-		{streamBlockSize - 1, streamBlockSize},   // across a block boundary
-		{streamBlockSize, 2*streamBlockSize - 1}, // exactly the second block
-		{2*streamBlockSize + 5, 3 * streamBlockSize},
-		{3 * streamBlockSize, size - 1}, // the short last stripe
-		{size - 1, size - 1},
-		{0, size - 1},
-	}
-	for _, r := range ranges {
-		t.Run(fmt.Sprintf("%d-%d", r.start, r.end), func(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
 			t.Parallel()
-			req := objectRequest(http.MethodGet, "k", "")
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", r.start, r.end))
+			const size = 3*streamBlockSize + 7919
+			f := newWriteFixture(2, 1)
+			f.cfg.StreamRangeReads = stream
+			body := randomBytes(t, size)
 
-			w := httptest.NewRecorder()
-			GetObject(f.mc, f.bc, f.ring, testCache(), f.cfg).ServeHTTP(w, req)
+			ctx := context.Background()
+			objectHash := model.ObjectHash("b", "k")
+			place, _, err := f.write(ctx, objectHash, bytes.NewReader(body), size)
+			require.NoError(t, err)
+			f.publish(t, objectHash, place)
 
-			require.Equal(t, http.StatusPartialContent, w.Code)
-			assert.Equal(t, fmt.Sprintf("bytes %d-%d/%d", r.start, r.end, size),
-				w.Header().Get("Content-Range"))
-			assert.Equal(t, body[r.start:r.end+1], w.Body.Bytes())
+			ranges := []struct{ start, end int64 }{
+				{0, 0},
+				{0, 1023},
+				{streamBlockSize - 1, streamBlockSize},   // across a block boundary
+				{streamBlockSize, 2*streamBlockSize - 1}, // exactly the second block
+				{2*streamBlockSize + 5, 3 * streamBlockSize},
+				{3 * streamBlockSize, size - 1}, // the short last stripe
+				{size - 1, size - 1},
+				{0, size - 1},
+			}
+			for _, r := range ranges {
+				t.Run(fmt.Sprintf("%d-%d", r.start, r.end), func(t *testing.T) {
+					t.Parallel()
+					req := objectRequest(http.MethodGet, "k", "")
+					req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", r.start, r.end))
+
+					w := httptest.NewRecorder()
+					GetObject(f.mc, f.bc, f.ring, testCache(), f.cfg).ServeHTTP(w, req)
+
+					require.Equal(t, http.StatusPartialContent, w.Code)
+					assert.Equal(t, fmt.Sprintf("bytes %d-%d/%d", r.start, r.end, size),
+						w.Header().Get("Content-Range"))
+					assert.Equal(t, body[r.start:r.end+1], w.Body.Bytes())
+				})
+			}
 		})
 	}
 }
