@@ -251,6 +251,16 @@ trailing_logs = 8
 		assert.True(t, absent.RS.DegradedWritesEnabled(), "absent means on")
 		assert.True(t, absent.RS.HintedHandoffEnabled(), "absent means on")
 	})
+
+	t.Run("stream range reads", func(t *testing.T) {
+		on, err := Load(write(t, base+"stream_range_reads = true\n"))
+		require.NoError(t, err)
+		assert.True(t, on.RS.StreamRangeReadsEnabled())
+
+		absent, err := Load(write(t, base))
+		require.NoError(t, err)
+		assert.False(t, absent.RS.StreamRangeReadsEnabled(), "absent means off")
+	})
 }
 
 // TestValidate_AdminPort covers the admin listener's port: it shares the host's

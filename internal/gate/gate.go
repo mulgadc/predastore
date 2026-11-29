@@ -59,6 +59,10 @@ type RS struct {
 	// HintedHandoff places a shard its owner refuses on the next node along
 	// the ring instead of leaving the stripe short.
 	HintedHandoff bool
+
+	// StreamRangeReads reads both pieces of a short ranged GET across a block
+	// at once.
+	StreamRangeReads bool
 }
 
 // RepairConfig tunes the background repair sweep. It is on by default: it is
@@ -175,11 +179,12 @@ type Config struct {
 // handlerConfig is the slice of the config the handlers read.
 func (s3 *Config) handlerConfig() handlers.Config {
 	return handlers.Config{
-		Region:         s3.Region,
-		DataShards:     s3.RS.Data,
-		ParityShards:   s3.RS.Parity,
-		DegradedWrites: s3.RS.DegradedWrites,
-		HintedHandoff:  s3.RS.HintedHandoff,
-		Buckets:        s3.Buckets,
+		Region:           s3.Region,
+		DataShards:       s3.RS.Data,
+		ParityShards:     s3.RS.Parity,
+		DegradedWrites:   s3.RS.DegradedWrites,
+		HintedHandoff:    s3.RS.HintedHandoff,
+		StreamRangeReads: s3.RS.StreamRangeReads,
+		Buckets:          s3.Buckets,
 	}
 }
