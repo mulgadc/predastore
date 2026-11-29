@@ -40,6 +40,7 @@ func (s *Server) checkStall(now time.Time) {
 	stalled := writing && open > stallBound
 	if !s.withdrawn.Load() {
 		if stalled && s.raft.State() == raft.Leader {
+			s.rejoinReady.Store(false)
 			s.withdrawn.Store(true)
 			s.layer.withdrawn.Store(true)
 			slog.Warn("Meta leader's raft log write has not returned; withdrawing so the other replicas elect a leader",
@@ -53,6 +54,7 @@ func (s *Server) checkStall(now time.Time) {
 	// learn of a successor, and clients wait until raft settles who leads.
 	if stalled {
 		s.layer.withdrawn.Store(true)
+		s.rejoinReady.Store(false)
 		return
 	}
 	if writing {
@@ -63,24 +65,26 @@ func (s *Server) checkStall(now time.Time) {
 		s.rejoin(false)
 		return
 	}
+	if s.rejoinReady.Swap(false) {
+		s.rejoin(true)
+		return
+	}
 	if s.rejoining.CompareAndSwap(false, true) {
 		// The barrier writes to the log, so it runs off the watchdog: a
-		// second stall must still be seen.
+		// second stall must still be seen. Its commit is acted on next poll.
 		s.stallWork.Go(func() {
 			defer s.rejoining.Store(false)
 			if err := s.raft.Barrier(rejoinBarrierWait).Error(); err == nil {
-				s.rejoin(true)
+				s.rejoinReady.Store(true)
 			}
 		})
 	}
 }
 
-// rejoin lets clients back in, unless raft traffic was stopped again for a
-// new stall meanwhile.
+// rejoin lets clients back in. Only the watchdog calls it, after it has found
+// no log write held and resumed raft traffic.
 func (s *Server) rejoin(barrier bool) {
-	if s.layer.withdrawn.Load() {
-		return
-	}
+	s.rejoinReady.Store(false)
 	if s.withdrawn.CompareAndSwap(true, false) {
 		slog.Info("Meta replica serves again after its raft log write returned",
 			"replica", s.cfg.NodeID, "leader", s.raft.State() == raft.Leader, "barrier", barrier)

@@ -61,9 +61,11 @@ type Server struct {
 	// raft log write has not returned. See watchStall.
 	withdrawn atomic.Bool
 	// rejoining is set while the barrier that lets a withdrawn leader serve
-	// again is pending; stallWork holds that goroutine.
-	rejoining atomic.Bool
-	stallWork sync.WaitGroup
+	// again is pending; stallWork holds that goroutine. rejoinReady reports
+	// its commit to the watchdog, which alone changes the fences.
+	rejoining   atomic.Bool
+	rejoinReady atomic.Bool
+	stallWork   sync.WaitGroup
 
 	// unregisterMetrics detaches the raft and storage gauge callbacks. They are
 	// nil until raft exists, since both read it on every collection.
