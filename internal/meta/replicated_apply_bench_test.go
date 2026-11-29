@@ -39,3 +39,35 @@ func BenchmarkMetaApplyReplicated(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkMetaClientPut is a metadata write as the gate makes it: through the
+// client, with the leader cached, on three voters.
+func BenchmarkMetaClientPut(b *testing.B) {
+	value := bytes.Repeat([]byte{0x70}, 48)
+	for _, callers := range []int{1, 16} {
+		b.Run(fmt.Sprintf("value=48B/callers=%d", callers), func(b *testing.B) {
+			cluster := startMapHeadTestCluster(b)
+			client := cluster.client(cluster.voters...)
+			client.cacheLeader(cluster.leader(b, client))
+			var n atomic.Uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			var wg sync.WaitGroup
+			for range callers {
+				wg.Go(func() {
+					for {
+						i := n.Add(1)
+						if i > uint64(b.N) {
+							return
+						}
+						if err := client.Put(b.Context(), fmt.Sprintf("objects/%d", i), value); err != nil {
+							b.Error(err)
+							return
+						}
+					}
+				})
+			}
+			wg.Wait()
+		})
+	}
+}

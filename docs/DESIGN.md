@@ -278,7 +278,7 @@ So a replica that leads and has had a log write open for more than 2 s withdraws
 - the stream layer refuses new raft dials and fails writes on the connections it dialed, so heartbeats stop and the followers elect a leader;
 - the handlers refuse writes and leader reads as not-leader with no leader hint, before they propose anything, so a swap refused this way is safe to send elsewhere.
 
-When the log write returns, raft traffic resumes first, so the replica can learn of a successor and step down. It serves clients again only once it is no longer leader, or, if no successor was elected, once a barrier commits through a quorum.
+When the log write returns, raft traffic resumes first, so the replica can learn of a successor and step down. It serves clients again only once it is no longer leader, or, if no successor was elected, once a barrier commits through a quorum. The barrier is itself a log write, so it runs off the watchdog, and a held write during the return stops raft traffic again. The stall is timed on the monotonic clock, so a wall-clock step cannot hide or invent one.
 
 The client keeps a write going while replicas refuse it as not-leader for up to 5 s, so the write outlasts an election with the default 1 s timers. A redirect to a replica that has already refused the write pauses like a refusal without a hint.
 A write delivered to the leader before it withdrew still waits for the drive.

@@ -60,6 +60,10 @@ type Server struct {
 	// withdrawn is set while this replica refuses client traffic because its
 	// raft log write has not returned. See watchStall.
 	withdrawn atomic.Bool
+	// rejoining is set while the barrier that lets a withdrawn leader serve
+	// again is pending; stallWork holds that goroutine.
+	rejoining atomic.Bool
+	stallWork sync.WaitGroup
 
 	// unregisterMetrics detaches the raft and storage gauge callbacks. They are
 	// nil until raft exists, since both read it on every collection.
@@ -159,7 +163,10 @@ func (s *Server) Run(ctx context.Context) error {
 	serveErr := srv.Run(ctx)
 	<-watching
 	<-stallWatching
-	return errors.Join(serveErr, s.shutdown())
+	// A pending rejoin barrier ends when raft shuts down.
+	err = errors.Join(serveErr, s.shutdown())
+	s.stallWork.Wait()
+	return err
 }
 
 // open acquires everything the replica runs on, in dependency order: the rpc

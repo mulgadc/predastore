@@ -19,19 +19,23 @@
 # Needs:  passwordless sudo (dmsetup, losetup, mkfs.ext4, mount), curl 7.75+
 #
 # Environment:
-#   STALL_WORK_ROOT  work directory, on a real disk (default ~/.cache/predastore-leader-stall)
-#   STALL_SECONDS    how long the leader's device is held (default 20)
-#   RESUME_BOUND     seconds within which writes must resume (default 6)
-#   STALL_KEEP_WORK  1 keeps the work directory
+#   STALL_WORK_ROOT    where each run makes its own directory, on a real disk
+#                      (default ~/.cache/predastore-leader-stall)
+#   STALL_SECONDS      how long the leader's device is held (default 20)
+#   RESUME_BOUND       seconds within which writes must resume (default 6)
+#   STALL_KEEP_WORK    1 keeps the run's cluster data; its results are always kept
 #   STALL_PORT_OFFSET  added to every port in the profile (default 20000), so
 #                      the run does not meet a cluster already on the defaults
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
-WORK="${STALL_WORK_ROOT:-$HOME/.cache/predastore-leader-stall}"
+ROOT="${STALL_WORK_ROOT:-$HOME/.cache/predastore-leader-stall}"
+mkdir -p "$ROOT"
+WORK=$(mktemp -d "$ROOT/run.XXXXXX")
+RUN_ID=$(basename "$WORK" | tr -c 'a-zA-Z0-9\n' '-' | tr '[:upper:]' '[:lower:]')
 STALL_SECONDS="${STALL_SECONDS:-20}"
 RESUME_BOUND="${RESUME_BOUND:-6}"
-CLUSTER=4host
+CLUSTER="leaderstall-$RUN_ID"
 export PREDA_CONFIG_DIR="$WORK/config"
 CONFIG="$PREDA_CONFIG_DIR/$CLUSTER.toml"
 export PREDA_DIR="$WORK/preda"
@@ -46,34 +50,41 @@ BUCKET=leader-stall
 declare -A META=([1]=2 [2]=5 [3]=8 [4]=11)
 
 now_ms() { date +%s%3N; }
-dev_name() { echo "pstall-host-$1"; }
+dev_name() { echo "pstall-$RUN_ID-host-$1"; }
 
+# Everything below is torn down only if this run created it.
+STARTED=0
+LOOPS=()
+DEVICES=()
+MOUNTS=()
+WORKERS=()
 # shellcheck disable=SC2317 # reached through the EXIT trap
 cleanup() {
     set +e
-    for h in "${!META[@]}"; do
-        sudo dmsetup resume "$(dev_name "$h")" 2> /dev/null
+    for name in "${DEVICES[@]}"; do
+        sudo dmsetup resume "$name" 2> /dev/null
     done
+    touch "$WORK/stop"
     [ "${#WORKERS[@]}" -gt 0 ] && kill "${WORKERS[@]}" 2> /dev/null
-    "$REPO_DIR/scripts/stop.sh" "$CLUSTER" > /dev/null 2>&1
-    for h in "${!META[@]}"; do
-        local mp="$BASE/host-$h/node-${META[$h]}" name loop
-        name=$(dev_name "$h")
-        mountpoint -q "$mp" && sudo umount "$mp"
-        loop=$(sudo dmsetup deps -o devname "$name" 2> /dev/null | sed -n 's/.*(\(loop[0-9]*\)).*/\1/p')
-        sudo dmsetup remove "$name" 2> /dev/null
-        [ -n "$loop" ] && sudo losetup -d "/dev/$loop"
-        rm -f "$WORK/host-$h.img"
+    [ "$STARTED" = 1 ] && "$REPO_DIR/scripts/stop.sh" "$CLUSTER" > /dev/null 2>&1
+    for mp in "${MOUNTS[@]}"; do
+        sudo umount "$mp"
     done
+    for name in "${DEVICES[@]}"; do
+        sudo dmsetup remove "$name"
+    done
+    for loop in "${LOOPS[@]}"; do
+        sudo losetup -d "$loop"
+    done
+    rm -f "$WORK"/host-*.img
     [ "${STALL_KEEP_WORK:-0}" = 1 ] || rm -rf "$PREDA_DIR"
+    echo "results: $OUT"
 }
-WORKERS=()
 trap cleanup EXIT
 
-mkdir -p "$WORK" "$OUT" "$PREDA_CONFIG_DIR"
-rm -f "$OUT"/*
+mkdir -p "$OUT" "$PREDA_CONFIG_DIR"
 awk -v off="${STALL_PORT_OFFSET:-20000}" '/^[[:space:]]*port[[:space:]]*=/ { sub(/[0-9]+/, $3 + off) } { print }' \
-    "$REPO_DIR/config/$CLUSTER.toml" > "$CONFIG"
+    "$REPO_DIR/config/4host.toml" > "$CONFIG"
 (cd "$REPO_DIR" && go build -o "$WORK/metastatus" ./scripts/bench/metastatus)
 GATE_PORT=$(awk '/role = "gate"/ { g = 1 } g && /port =/ { print $3; exit }' "$CONFIG")
 
@@ -84,13 +95,17 @@ for h in "${!META[@]}"; do
     img="$WORK/host-$h.img"
     truncate -s 512M "$img"
     loop=$(sudo losetup --direct-io=on --show -f "$img")
+    LOOPS+=("$loop")
     sudo dmsetup create "$name" --table "0 $(sudo blockdev --getsz "$loop") linear $loop 0"
+    DEVICES+=("$name")
     sudo mkfs.ext4 -q -F "/dev/mapper/$name"
     mkdir -p "$mp"
     sudo mount "/dev/mapper/$name" "$mp"
+    MOUNTS+=("$mp")
     sudo chown "$(id -u):$(id -g)" "$mp"
 done
 
+STARTED=1
 "$REPO_DIR/scripts/start.sh" -w "$CLUSTER"
 
 leader_host() {
@@ -135,7 +150,7 @@ done
 for h in "${GATES[@]}"; do
     (
         i=0
-        while :; do
+        while [ ! -e "$WORK/stop" ]; do
             (
                 key="p-h$h-$i"
                 start=$(now_ms)
@@ -145,6 +160,7 @@ for h in "${GATES[@]}"; do
             i=$((i + 1))
             sleep 0.25
         done
+        wait
     ) &
     WORKERS+=("$!")
 done
@@ -152,7 +168,7 @@ done
 # One writer overwrites one key with numbered bodies: "<start> <dur> <status> <n>".
 (
     n=0
-    while :; do
+    while [ ! -e "$WORK/stop" ]; do
         echo "same-$n" > "$WORK/over/$n"
         start=$(now_ms)
         code=$(s3 "${GATES[0]}" PUT "/$BUCKET/same" "$WORK/over/$n" || true)
@@ -171,9 +187,10 @@ sleep "$STALL_SECONDS"
 RESUME_AT=$(now_ms)
 sudo dmsetup resume "$(dev_name "$LEADER")"
 sleep 10
-kill "${WORKERS[@]}" 2> /dev/null || true
+# Stop scheduling, then wait for every PUT in flight to record its answer.
+touch "$WORK/stop"
+wait "${WORKERS[@]}"
 WORKERS=()
-wait 2> /dev/null || true
 
 echo "leader afterwards: host $(leader_host)"
 sort -n "$OUT/probes.txt" > "$OUT/probes.sorted"
@@ -211,14 +228,24 @@ done < "$OUT/probes.sorted"
 echo "readback: $((checked - bad)) of $checked acknowledged probes read back byte-identical"
 [ "$bad" = 0 ] || verdict=1
 
-# The overwritten key holds the last acknowledged body or a later attempt.
+# The overwritten key holds exactly the body of the last acknowledged
+# overwrite or of a later attempt, and overwrites were acknowledged across the
+# fault: one started during the stall and one after the resume.
 last_ok=$(awk '$3 == 200 { n = $4 } END { print (n == "" ? -1 : n) }' "$OUT/overwrites.txt")
 last_try=$(awk '{ n = $4 } END { print n }' "$OUT/overwrites.txt")
+during_ok=$(awk -v s="$STALL_START" -v e="$RESUME_AT" '$3 == 200 && $1 >= s && $1 < e' "$OUT/overwrites.txt" | wc -l)
+after_ok=$(awk -v e="$RESUME_AT" '$3 == 200 && $1 >= e' "$OUT/overwrites.txt" | wc -l)
 got=$(s3 "${GATES[0]}" GET "/$BUCKET/same" "" "$WORK/get/same" || true)
-held=$(sed -n 's/^same-\([0-9]*\)$/\1/p' "$WORK/get/same" 2> /dev/null)
-acked=$(awk '$3 == 200' "$OUT/overwrites.txt" | wc -l)
-echo "overwrites: $acked of $(wc -l < "$OUT/overwrites.txt") acknowledged; last acknowledged $last_ok, last tried $last_try, key holds ${held:-nothing} (status $got)"
-if [ "$got" != 200 ] || [ -z "$held" ] || [ "$held" -lt "$last_ok" ] || [ "$held" -gt "$last_try" ]; then
+held=""
+for n in $(seq "$((last_ok < 0 ? 0 : last_ok))" "$last_try"); do
+    if cmp -s "$WORK/over/$n" "$WORK/get/same"; then held=$n; fi
+done
+echo "overwrites: $during_ok acknowledged during the stall, $after_ok after; last acknowledged $last_ok, last tried $last_try; key holds ${held:-no matching body} (status $got)"
+if [ "$last_ok" -lt 0 ] || [ "$during_ok" = 0 ] || [ "$after_ok" = 0 ]; then
+    echo "FAIL: no overwrite was acknowledged across the fault"
+    verdict=1
+fi
+if [ "$got" != 200 ] || [ -z "$held" ]; then
     echo "FAIL: the overwritten key does not hold the last acknowledged body or a later attempt"
     verdict=1
 fi
