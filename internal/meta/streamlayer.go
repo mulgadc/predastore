@@ -2,8 +2,10 @@ package meta
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -39,6 +41,28 @@ type RPCStreamLayer struct {
 	accept chan net.Conn
 	closed chan struct{}
 	once   sync.Once
+
+	// withdrawn stops this replica's outbound raft traffic, heartbeats
+	// included, so its followers stop hearing from it and elect.
+	withdrawn atomic.Bool
+}
+
+// errWithdrawn fails outbound raft traffic while the replica is withdrawn.
+var errWithdrawn = errors.New("meta replica withdrawn: its raft log write has not returned")
+
+// withdrawnConn fails writes while its layer is withdrawn. Raft keeps dialed
+// connections pooled, so refusing new dials alone would not stop heartbeats.
+type withdrawnConn struct {
+	net.Conn
+	layer *RPCStreamLayer
+}
+
+func (c *withdrawnConn) Write(b []byte) (int, error) {
+	if c.layer.withdrawn.Load() {
+		_ = c.Conn.Close()
+		return 0, errWithdrawn
+	}
+	return c.Conn.Write(b)
 }
 
 func NewRPCStreamLayer(advertise string, dial RaftDialFunc) *RPCStreamLayer {
@@ -51,6 +75,9 @@ func NewRPCStreamLayer(advertise string, dial RaftDialFunc) *RPCStreamLayer {
 }
 
 func (l *RPCStreamLayer) Dial(address raft.ServerAddress, timeout time.Duration) (net.Conn, error) {
+	if l.withdrawn.Load() {
+		return nil, errWithdrawn
+	}
 	ctx := context.Background()
 	if timeout > 0 {
 		var cancel context.CancelFunc
@@ -61,7 +88,7 @@ func (l *RPCStreamLayer) Dial(address raft.ServerAddress, timeout time.Duration)
 	if err != nil {
 		return nil, err
 	}
-	return transport.NewStreamConn(stream), nil
+	return &withdrawnConn{Conn: transport.NewStreamConn(stream), layer: l}, nil
 }
 
 func (l *RPCStreamLayer) Accept() (net.Conn, error) {
