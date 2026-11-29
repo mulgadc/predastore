@@ -54,12 +54,13 @@ var errWithdrawn = errors.New("meta replica withdrawn: its raft log write has no
 // connections pooled, so refusing new dials alone would not stop heartbeats.
 type withdrawnConn struct {
 	net.Conn
+
 	layer *RPCStreamLayer
 }
 
 func (c *withdrawnConn) Write(b []byte) (int, error) {
 	if c.layer.withdrawn.Load() {
-		_ = c.Conn.Close()
+		_ = c.Close()
 		return 0, errWithdrawn
 	}
 	return c.Conn.Write(b)
