@@ -57,6 +57,16 @@ type Server struct {
 	// of a field Run has not written yet.
 	raftUp atomic.Bool
 
+	// withdrawn is set while this replica refuses client traffic because its
+	// raft log write has not returned. See watchStall.
+	withdrawn atomic.Bool
+	// rejoining is set while the barrier that lets a withdrawn leader serve
+	// again is pending; stallWork holds that goroutine. rejoinReady reports
+	// its commit to the watchdog, which alone changes the fences.
+	rejoining   atomic.Bool
+	rejoinReady atomic.Bool
+	stallWork   sync.WaitGroup
+
 	// unregisterMetrics detaches the raft and storage gauge callbacks. They are
 	// nil until raft exists, since both read it on every collection.
 	unregisterMetrics     func() error
@@ -133,6 +143,11 @@ func (s *Server) Run(ctx context.Context) error {
 		defer close(watching)
 		s.watchLeader(ctx)
 	}()
+	stallWatching := make(chan struct{})
+	go func() {
+		defer close(stallWatching)
+		s.watchStall(ctx)
+	}()
 
 	// The rpc drain waits on the raft dial handlers, and those are parked in
 	// Deliver until the layer closes. Closing it here rather than in shutdown
@@ -149,7 +164,11 @@ func (s *Server) Run(ctx context.Context) error {
 
 	serveErr := srv.Run(ctx)
 	<-watching
-	return errors.Join(serveErr, s.shutdown())
+	<-stallWatching
+	// A pending rejoin barrier ends when raft shuts down.
+	err = errors.Join(serveErr, s.shutdown())
+	s.stallWork.Wait()
+	return err
 }
 
 // open acquires everything the replica runs on, in dependency order: the rpc
@@ -210,6 +229,7 @@ func (s *Server) open() (*rpc.Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create bolt store: %w", err)
 	}
+	s.bolt.beforeStore = s.cfg.beforeStore
 	snapshots, err := newSnapshotStore(filepath.Join(s.cfg.DataDir, "snapshots"), 2, os.Stderr)
 	if err != nil {
 		return nil, fmt.Errorf("create snapshot store: %w", err)
@@ -462,7 +482,7 @@ func (s *Server) swap(key string, value []byte) ([]byte, error) {
 // txn proposes a conditional transaction. A not-leader error means raft
 // appended nothing; every other error leaves the outcome unknown.
 func (s *Server) txn(checks []TxnCheck, writes []TxnWrite) (TxnResult, error) {
-	if s.raft.State() != raft.Leader {
+	if !s.leads() {
 		return TxnResult{}, ErrNotLeader
 	}
 	data, err := json.Marshal(Command{Type: CommandTxn, Checks: checks, Writes: writes})
@@ -506,7 +526,7 @@ func (s *Server) applyValue(cmd Command) ([]byte, error) {
 	if IsReservedKey(cmd.Key) {
 		return nil, fmt.Errorf("%w: %q", ErrReservedKey, cmd.Key)
 	}
-	if s.raft.State() != raft.Leader {
+	if !s.leads() {
 		return nil, ErrNotLeader
 	}
 
@@ -546,8 +566,17 @@ func (s *Server) scan(prefix, after string, fn func(key string, value []byte) er
 // leaderAddr returns the advertise address of the current leader, empty while
 // there is none.
 func (s *Server) leaderAddr() string {
+	if s.withdrawn.Load() {
+		return ""
+	}
 	addr, _ := s.raft.LeaderWithID()
 	return string(addr)
+}
+
+// leads reports whether this replica may propose: raft's leader, and not
+// withdrawn. A refusal here comes before any proposal.
+func (s *Server) leads() bool {
+	return s.raft.State() == raft.Leader && !s.withdrawn.Load()
 }
 
 // leaderReadWait bounds how long a leader read waits to start its barrier.
@@ -557,6 +586,9 @@ const leaderReadWait = 5 * time.Second
 // code, empty meaning yes. The barrier commits through a quorum and applies every
 // earlier entry first, which also covers a new leader's unapplied prior term.
 func (s *Server) leaderRead() string {
+	if s.withdrawn.Load() {
+		return ErrCodeNotLeader
+	}
 	future := s.raft.Barrier(leaderReadWait)
 	code := raftReadCode(future.Error())
 	if applied, ok := future.(raft.IndexFuture); code == "" && ok {
@@ -584,6 +616,9 @@ type authorityReadQueue struct {
 }
 
 func (s *Server) authorityRead(ctx context.Context) string {
+	if s.withdrawn.Load() {
+		return ErrCodeNotLeader
+	}
 	ctx, cancel := context.WithTimeout(ctx, leaderReadWait)
 	defer cancel()
 	return s.authorityQueue.wait(ctx, s.freshAuthorityRead)

@@ -1,6 +1,9 @@
 package meta
 
 import (
+	"sync/atomic"
+	"time"
+
 	"github.com/hashicorp/raft"
 	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
 	"go.etcd.io/bbolt"
@@ -23,6 +26,14 @@ type logStore struct {
 
 	batch       uint64
 	deleteRange func(from, to uint64) error
+	beforeStore func()
+
+	// storeStart is when the log write in progress began, as nanoseconds
+	// after opened plus one, or 0 with none. Measured on the monotonic clock,
+	// so a wall-clock step cannot hide or invent a stall. Raft writes its log
+	// from one goroutine.
+	opened     time.Time
+	storeStart atomic.Int64
 }
 
 // openLogStore opens the raft log without syncing bolt's freelist. Synced, the
@@ -39,7 +50,7 @@ func openLogStore(path string) (*logStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &logStore{BoltStore: bolt, batch: trimBatch, deleteRange: bolt.DeleteRange}, nil
+	return &logStore{BoltStore: bolt, batch: trimBatch, deleteRange: bolt.DeleteRange, opened: time.Now()}, nil
 }
 
 // DeleteRange splits only a prefix: a range that covers the first entry and
@@ -63,4 +74,27 @@ func (s *logStore) DeleteRange(from, to uint64) error {
 		}
 	}
 	return nil
+}
+
+func (s *logStore) StoreLog(log *raft.Log) error {
+	return s.StoreLogs([]*raft.Log{log})
+}
+
+func (s *logStore) StoreLogs(logs []*raft.Log) error {
+	s.storeStart.Store(int64(time.Since(s.opened)) + 1)
+	defer s.storeStart.Store(0)
+	if s.beforeStore != nil {
+		s.beforeStore()
+	}
+	return s.BoltStore.StoreLogs(logs)
+}
+
+// storeOpenFor reports whether a log write is in progress and how long it has
+// run. now must carry a monotonic reading, as time.Now does.
+func (s *logStore) storeOpenFor(now time.Time) (time.Duration, bool) {
+	start := s.storeStart.Load()
+	if start == 0 {
+		return 0, false
+	}
+	return now.Sub(s.opened) - time.Duration(start-1), true
 }

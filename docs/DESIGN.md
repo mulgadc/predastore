@@ -267,6 +267,22 @@ Raft has no port of its own. `RPCStreamLayer` implements `raft.StreamLayer` over
 
 One pool serves both directions: the client dials peers from it and the rpc server donates the connections it accepts back to it, so a connection carries raft traffic whichever end opened it.
 
+## A leader whose log write does not return
+
+A drive that stops completing I/O holds a leader's log write until the kernel's I/O timeout, about 10 s on NVMe.
+Raft saves an entry to the leader's own log before it replicates it, and everything else the leader does waits behind that write: later writes, leader reads and its lease check.
+Heartbeats run on their own goroutine and touch no disk, so the followers keep hearing from the leader and never elect, and no write commits anywhere.
+
+So a replica that leads and has had a log write open for more than 2 s withdraws (`internal/meta/stall.go`):
+
+- the stream layer refuses new raft dials and fails writes on the connections it dialed, so heartbeats stop and the followers elect a leader;
+- the handlers refuse writes and leader reads as not-leader with no leader hint, before they propose anything, so a swap refused this way is safe to send elsewhere.
+
+When the log write returns, raft traffic resumes first, so the replica can learn of a successor and step down. It serves clients again only once it is no longer leader, or, if no successor was elected, once a barrier commits through a quorum. The barrier is itself a log write, so it runs off the watchdog, and a held write during the return stops raft traffic again. The stall is timed on the monotonic clock, so a wall-clock step cannot hide or invent one.
+
+The client keeps a write going while replicas refuse it as not-leader for up to 5 s, so the write outlasts an election with the default 1 s timers. A redirect to a replica that has already refused the write pauses like a refusal without a hint.
+A write delivered to the leader before it withdrew still waits for the drive.
+
 ## Two databases
 
 | Store | Backend | Holds |

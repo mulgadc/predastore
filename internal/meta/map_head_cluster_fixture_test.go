@@ -19,7 +19,7 @@ type mapHeadTestCluster struct {
 	client   func(...config.NodeID) *Client
 }
 
-func startMapHeadTestCluster(t testing.TB) mapHeadTestCluster {
+func startMapHeadTestCluster(t testing.TB, opts ...func(config.NodeID, *Config)) mapHeadTestCluster {
 	t.Helper()
 	const host = "map-head-replica-test"
 	voters := []config.NodeID{1, 2, 3}
@@ -40,12 +40,16 @@ func startMapHeadTestCluster(t testing.TB) mapHeadTestCluster {
 		require.NoError(t, err)
 		resolver, err := rpc.NewResolver(cfg, id, tr)
 		require.NoError(t, err)
-		replica, err := New(Config{
+		mcfg := Config{
 			NodeID: id, DataDir: dirs[id], Peers: voters, Bootstrap: bootstrap,
 			Listeners: []transport.Listener{listener}, Resolver: resolver,
 			HeartbeatTimeout: 150 * time.Millisecond, ElectionTimeout: 150 * time.Millisecond,
 			LeaderLeaseTimeout: 150 * time.Millisecond, CommitTimeout: 10 * time.Millisecond,
-		})
+		}
+		for _, opt := range opts {
+			opt(id, &mcfg)
+		}
+		replica, err := New(mcfg)
 		require.NoError(t, err)
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)

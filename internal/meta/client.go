@@ -65,6 +65,11 @@ type Client struct {
 // the others, so erring long is cheap.
 const replicaCooldown = 30 * time.Second
 
+// refusalWait is how long a write keeps trying while replicas refuse it as not
+// the leader, before refusals count against its attempts. It covers an
+// election with the default 1 s timers, pre-vote included.
+const refusalWait = 5 * time.Second
+
 // ClientConfig configures a Client.
 type ClientConfig struct {
 	// Client carries the streams; it owns the mapping from node id to
@@ -658,8 +663,10 @@ func (c *Client) writeValue(ctx context.Context, op rpc.Opcode, req *MetaRequest
 	target := candidates[next]
 
 	var lastErr error
+	var refusingSince time.Time
+	refused := make(map[config.NodeID]bool, len(c.replicas))
 	attempts := c.maxRetries * len(c.replicas)
-	for attempt := range attempts {
+	for attempt := 0; attempt < attempts; attempt++ {
 		resp, err := c.call(ctx, target, op, req, body)
 		switch {
 		case err != nil:
@@ -681,7 +688,16 @@ func (c *Client) writeValue(ctx context.Context, op rpc.Opcode, req *MetaRequest
 			return nil, fmt.Errorf("write %q: replica %d: %s", req.Key, target, resp.Err)
 		case resp.Err == ErrCodeNotLeader:
 			lastErr = ErrNotLeader
-			if id, perr := ParseRaftAddress(resp.Leader); perr == nil {
+			// A refusal comes before any proposal. While an election may still
+			// be settling, it does not use up the write's attempts.
+			refused[target] = true
+			if refusingSince.IsZero() {
+				refusingSince = c.now()
+			}
+			if c.now().Sub(refusingSince) < refusalWait {
+				attempt--
+			}
+			if id, perr := ParseRaftAddress(resp.Leader); perr == nil && !refused[id] {
 				// The replica knows the leader: go straight there.
 				telemetry.RecordMetaRedirect(ctx, telemetry.RedirectNotLeader)
 				target = id

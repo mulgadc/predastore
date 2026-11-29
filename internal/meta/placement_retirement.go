@@ -126,7 +126,7 @@ func (s *Server) handleRetirePlacement(ctx context.Context, req MetaRequest, str
 }
 
 func (s *Server) confirmRetirementSupport(ctx context.Context) error {
-	if s.raft.State() != raft.Leader {
+	if !s.leads() {
 		return ErrNotLeader
 	}
 	term := s.raft.CurrentTerm()
