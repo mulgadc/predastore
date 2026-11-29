@@ -902,26 +902,32 @@ func (f *FSM) ScanFrom(prefix, after string, fn func(key string, value []byte) e
 	defer f.mu.RUnlock()
 
 	return f.db.View(func(txn *badger.Txn) error {
+		// The default iterator skips deleted keys itself on its way to the next
+		// live one, so reaching a page's last row would walk every deleted key
+		// after it. With every version visible, each step is one entry.
 		opts := badger.DefaultIteratorOptions
 		opts.Prefix = []byte(prefix)
+		opts.AllVersions = true
+		opts.PrefetchValues = false
 		it := txn.NewIterator(opts)
 		defer it.Close()
 
-		// Seek lands on the cursor itself when it still exists, so the first
-		// key is skipped explicitly rather than by seeking to a successor this
-		// would have to synthesise.
+		// Versions of one key come newest first. The cursor counts as seen, so
+		// every version of it is skipped.
+		seen := []byte(after)
 		if after != "" {
-			it.Seek([]byte(after))
-			if it.Valid() && string(it.Item().Key()) == after {
-				it.Next()
-			}
+			it.Seek(seen)
 		} else {
 			it.Rewind()
 		}
 
 		for ; it.Valid(); it.Next() {
 			item := it.Item()
-			if IsReservedKey(item.Key()) {
+			if bytes.Equal(item.Key(), seen) {
+				continue
+			}
+			seen = item.KeyCopy(seen[:0])
+			if item.IsDeletedOrExpired() || IsReservedKey(item.Key()) {
 				continue
 			}
 			key := string(item.Key())

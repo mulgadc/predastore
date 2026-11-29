@@ -12,7 +12,7 @@ import (
 
 // newTestDB opens a badger store the FSM can be pointed at directly, standing
 // in for the one the raft node opens under its data dir.
-func newTestDB(t *testing.T) *badger.DB {
+func newTestDB(t testing.TB) *badger.DB {
 	t.Helper()
 	db, err := badger.Open(badger.DefaultOptions(t.TempDir()).WithLoggingLevel(badger.WARNING))
 	require.NoError(t, err)
@@ -22,7 +22,7 @@ func newTestDB(t *testing.T) *badger.DB {
 
 // dbSet writes a raw key, bypassing raft: the FSM's own read path is what is
 // under test, not the consensus write path.
-func dbSet(t *testing.T, db *badger.DB, key, value []byte) {
+func dbSet(t testing.TB, db *badger.DB, key, value []byte) {
 	t.Helper()
 	require.NoError(t, db.Update(func(txn *badger.Txn) error {
 		return txn.Set(key, value)
