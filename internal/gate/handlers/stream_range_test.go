@@ -268,7 +268,7 @@ func TestThreePiecesAreReadOneAfterTheOther(t *testing.T) {
 			pieces := lay.pieces(start, end)
 			require.Len(t, pieces, 3)
 			asReq := func(p piece) blob.GetRequest {
-				return blob.GetRequest{Index: uint32(p.shard), RangeStart: p.at, RangeEnd: p.at + p.length - 1} //nolint:gosec // G115: two shards.
+				return blob.GetRequest{Index: uint32(p.shard), RangeStart: p.at, RangeEnd: p.at + p.length - 1}
 			}
 			bc := &pieceHoldBlob{
 				fakeBlob: f.bc,
