@@ -230,17 +230,17 @@ echo "readback: $((checked - bad)) of $checked acknowledged probes read back byt
 
 # The overwritten key holds exactly the body of the last acknowledged
 # overwrite or of a later attempt, and overwrites were acknowledged across the
-# fault: one started during the stall and one after the resume.
+# fault: one started and answered during the stall, and one after the resume.
 last_ok=$(awk '$3 == 200 { n = $4 } END { print (n == "" ? -1 : n) }' "$OUT/overwrites.txt")
 last_try=$(awk '{ n = $4 } END { print n }' "$OUT/overwrites.txt")
-during_ok=$(awk -v s="$STALL_START" -v e="$RESUME_AT" '$3 == 200 && $1 >= s && $1 < e' "$OUT/overwrites.txt" | wc -l)
+during_ok=$(awk -v s="$STALL_START" -v e="$RESUME_AT" '$3 == 200 && $1 >= s && $1 + $2 < e' "$OUT/overwrites.txt" | wc -l)
 after_ok=$(awk -v e="$RESUME_AT" '$3 == 200 && $1 >= e' "$OUT/overwrites.txt" | wc -l)
 got=$(s3 "${GATES[0]}" GET "/$BUCKET/same" "" "$WORK/get/same" || true)
 held=""
 for n in $(seq "$((last_ok < 0 ? 0 : last_ok))" "$last_try"); do
     if cmp -s "$WORK/over/$n" "$WORK/get/same"; then held=$n; fi
 done
-echo "overwrites: $during_ok acknowledged during the stall, $after_ok after; last acknowledged $last_ok, last tried $last_try; key holds ${held:-no matching body} (status $got)"
+echo "overwrites: $during_ok acknowledged within the stall, $after_ok after the resume; last acknowledged $last_ok, last tried $last_try; key holds ${held:-no matching body} (status $got)"
 if [ "$last_ok" -lt 0 ] || [ "$during_ok" = 0 ] || [ "$after_ok" = 0 ]; then
     echo "FAIL: no overwrite was acknowledged across the fault"
     verdict=1

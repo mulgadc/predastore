@@ -1,6 +1,7 @@
 package meta
 
 import (
+	"bytes"
 	"context"
 	"sync"
 	"sync/atomic"
@@ -157,6 +158,14 @@ func TestLeaderStall_ReleaseWithoutSuccessor(t *testing.T) {
 	}
 	logs.stalled.Store(uint64(stalled))
 	waitWithdrawn(t, all, stalled)
+
+	// A placement retirement is refused the same way, before its preflight.
+	retire := request(string(append([]byte("objects/"), bytes.Repeat([]byte{0x01}, 32)...)), 0)
+	retire.Epoch = 2
+	resp, err := all.call(ctx, stalled, OpMetaRetirePlacement, retire, []byte("observed"))
+	require.NoError(t, err)
+	assert.Equal(t, ErrCodeNotLeader, resp.Err)
+	assert.Empty(t, resp.Leader)
 
 	// The held write returns; the rejoin barrier's write is held next. The
 	// replica must stay withdrawn past the stall bound.
