@@ -59,16 +59,22 @@ func hedgedBound(f writeFixture, n int64) int64 {
 func TestARangeAcrossABlockReadsOnlyItsOwnBytes(t *testing.T) {
 	t.Parallel()
 
-	const size = 3*streamBlockSize + 7919
-	f := newWriteFixture(2, 1)
-	body := publishedObject(t, f, size)
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			t.Parallel()
+			const size = 3*streamBlockSize + 7919
+			f := newWriteFixture(2, 1)
+			f.cfg.StreamRangeReads = stream
+			body := publishedObject(t, f, size)
 
-	start, end := int64(streamBlockSize-2048), int64(streamBlockSize+2047)
-	w, read := getRange(t, f, start, end)
+			start, end := int64(streamBlockSize-2048), int64(streamBlockSize+2047)
+			w, read := getRange(t, f, start, end)
 
-	require.Equal(t, http.StatusPartialContent, w.Code)
-	require.Equal(t, body[start:end+1], w.Body.Bytes())
-	assert.LessOrEqual(t, read, hedgedBound(f, end-start+1), "a %d byte range read %d bytes from the nodes", end-start+1, read)
+			require.Equal(t, http.StatusPartialContent, w.Code)
+			require.Equal(t, body[start:end+1], w.Body.Bytes())
+			assert.LessOrEqual(t, read, hedgedBound(f, end-start+1), "a %d byte range read %d bytes from the nodes", end-start+1, read)
+		})
+	}
 }
 
 // viperblock's chunk is a 10-byte header and 1,024 blocks of 4 KiB, so under
@@ -77,17 +83,23 @@ func TestARangeAcrossABlockReadsOnlyItsOwnBytes(t *testing.T) {
 func TestViperblockBlock511ReadsOnlyItsOwnBytes(t *testing.T) {
 	t.Parallel()
 
-	const size = 10 + 1024*4096
-	f := newWriteFixture(2, 1)
-	body := publishedObject(t, f, size)
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			t.Parallel()
+			const size = 10 + 1024*4096
+			f := newWriteFixture(2, 1)
+			f.cfg.StreamRangeReads = stream
+			body := publishedObject(t, f, size)
 
-	start := int64(10 + 511*4096)
-	end := start + 4095
-	w, read := getRange(t, f, start, end)
+			start := int64(10 + 511*4096)
+			end := start + 4095
+			w, read := getRange(t, f, start, end)
 
-	require.Equal(t, http.StatusPartialContent, w.Code)
-	require.Equal(t, body[start:end+1], w.Body.Bytes())
-	assert.LessOrEqual(t, read, hedgedBound(f, 4096), "block 511 read %d bytes from the nodes", read)
+			require.Equal(t, http.StatusPartialContent, w.Code)
+			require.Equal(t, body[start:end+1], w.Body.Bytes())
+			assert.LessOrEqual(t, read, hedgedBound(f, 4096), "block 511 read %d bytes from the nodes", read)
+		})
+	}
 }
 
 // A node that does not answer must not turn a crossing range into an error:
@@ -95,20 +107,26 @@ func TestViperblockBlock511ReadsOnlyItsOwnBytes(t *testing.T) {
 func TestARangeAcrossABlockSurvivesALostShard(t *testing.T) {
 	t.Parallel()
 
-	const size = 10 + 1024*4096
-	for _, lost := range []uint32{0, 1, 2} {
-		t.Run(fmt.Sprintf("shard %d lost", lost), func(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
 			t.Parallel()
-			f := newWriteFixture(2, 1)
-			body := publishedObject(t, f, size)
-			f.bc.failGetOn = func(index uint32) bool { return index == lost }
+			const size = 10 + 1024*4096
+			for _, lost := range []uint32{0, 1, 2} {
+				t.Run(fmt.Sprintf("shard %d lost", lost), func(t *testing.T) {
+					t.Parallel()
+					f := newWriteFixture(2, 1)
+					f.cfg.StreamRangeReads = stream
+					body := publishedObject(t, f, size)
+					f.bc.failGetOn = func(index uint32) bool { return index == lost }
 
-			start := int64(10 + 511*4096)
-			end := start + 4095
-			w, _ := getRange(t, f, start, end)
+					start := int64(10 + 511*4096)
+					end := start + 4095
+					w, _ := getRange(t, f, start, end)
 
-			require.Equal(t, http.StatusPartialContent, w.Code)
-			assert.Equal(t, body[start:end+1], w.Body.Bytes())
+					require.Equal(t, http.StatusPartialContent, w.Code)
+					assert.Equal(t, body[start:end+1], w.Body.Bytes())
+				})
+			}
 		})
 	}
 }
@@ -155,25 +173,31 @@ func TestPiecesAreTheRangesBytesBlockByBlock(t *testing.T) {
 func TestAShortPieceFallsBackToTheStripes(t *testing.T) {
 	t.Parallel()
 
-	const size = 10 + 1024*4096
-	f := newWriteFixture(2, 1)
-	body := publishedObject(t, f, size)
-	start := int64(10 + 511*4096)
-	end := start + 4095
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			t.Parallel()
+			const size = 10 + 1024*4096
+			f := newWriteFixture(2, 1)
+			f.cfg.StreamRangeReads = stream
+			body := publishedObject(t, f, size)
+			start := int64(10 + 511*4096)
+			end := start + 4095
 
-	// Block 511's second piece is the first 5 bytes of data shard 1. Parity
-	// fails too, so the hedge cannot rebuild it and only the stripes are left.
-	f.bc.shortGetOn = func(req blob.GetRequest) bool {
-		return req.Index == 1 && req.RangeStart == 0 && req.RangeEnd == 4
+			// Block 511's second piece is the first 5 bytes of data shard 1. Parity
+			// fails too, so the hedge cannot rebuild it and only the stripes are left.
+			f.bc.shortGetOn = func(req blob.GetRequest) bool {
+				return req.Index == 1 && req.RangeStart == 0 && req.RangeEnd == 4
+			}
+			f.bc.failGetOn = func(index uint32) bool { return index == 2 }
+			w, read := getRange(t, f, start, end)
+
+			require.Equal(t, http.StatusPartialContent, w.Code)
+			assert.Equal(t, "4096", w.Header().Get("Content-Length"))
+			assert.Equal(t, fmt.Sprintf("bytes %d-%d/%d", start, end, size), w.Header().Get("Content-Range"))
+			assert.Equal(t, body[start:end+1], w.Body.Bytes())
+			assert.Greater(t, read, int64(2*4096), "only the stripe reader reads more than the range, so it did not run")
+		})
 	}
-	f.bc.failGetOn = func(index uint32) bool { return index == 2 }
-	w, read := getRange(t, f, start, end)
-
-	require.Equal(t, http.StatusPartialContent, w.Code)
-	assert.Equal(t, "4096", w.Header().Get("Content-Length"))
-	assert.Equal(t, fmt.Sprintf("bytes %d-%d/%d", start, end, size), w.Header().Get("Content-Range"))
-	assert.Equal(t, body[start:end+1], w.Body.Bytes())
-	assert.Greater(t, read, int64(2*4096), "only the stripe reader reads more than the range, so it did not run")
 }
 
 // An owner that answers short must lose to a reconstruction that answers in
@@ -181,20 +205,26 @@ func TestAShortPieceFallsBackToTheStripes(t *testing.T) {
 func TestAShortOwnerLosesToItsReconstruction(t *testing.T) {
 	t.Parallel()
 
-	const size = 10 + 1024*4096
-	f := newWriteFixture(2, 1)
-	body := publishedObject(t, f, size)
-	start := int64(10 + 511*4096)
-	end := start + 4095
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			t.Parallel()
+			const size = 10 + 1024*4096
+			f := newWriteFixture(2, 1)
+			f.cfg.StreamRangeReads = stream
+			body := publishedObject(t, f, size)
+			start := int64(10 + 511*4096)
+			end := start + 4095
 
-	f.bc.shortGetOn = func(req blob.GetRequest) bool {
-		return req.Index == 1 && req.RangeStart == 0 && req.RangeEnd == 4
+			f.bc.shortGetOn = func(req blob.GetRequest) bool {
+				return req.Index == 1 && req.RangeStart == 0 && req.RangeEnd == 4
+			}
+			w, read := getRange(t, f, start, end)
+
+			require.Equal(t, http.StatusPartialContent, w.Code)
+			assert.Equal(t, body[start:end+1], w.Body.Bytes())
+			assert.LessOrEqual(t, read, hedgedBound(f, 4096), "the hedge answered, not the stripe reader")
+		})
 	}
-	w, read := getRange(t, f, start, end)
-
-	require.Equal(t, http.StatusPartialContent, w.Code)
-	assert.Equal(t, body[start:end+1], w.Body.Bytes())
-	assert.LessOrEqual(t, read, hedgedBound(f, 4096), "the hedge answered, not the stripe reader")
 }
 
 // A crossing range whose owner lacks the shard, with parity stalled, must be
@@ -203,41 +233,47 @@ func TestAShortOwnerLosesToItsReconstruction(t *testing.T) {
 func TestARangeAcrossABlockReadsTheHandoffHolder(t *testing.T) {
 	t.Parallel()
 
-	const size = 10 + 1024*4096
-	f := newHandoffFixture(2, 1, 1)
-	objectHash := model.ObjectHash("b", "k")
-	owners, err := f.ring.Nodes(objectHash, 4)
-	require.NoError(t, err)
-	f.bc.mu.Lock()
-	f.bc.down[owners[1]] = true
-	f.bc.mu.Unlock()
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			t.Parallel()
+			const size = 10 + 1024*4096
+			f := newHandoffFixture(2, 1, 1)
+			f.cfg.StreamRangeReads = stream
+			objectHash := model.ObjectHash("b", "k")
+			owners, err := f.ring.Nodes(objectHash, 4)
+			require.NoError(t, err)
+			f.bc.mu.Lock()
+			f.bc.down[owners[1]] = true
+			f.bc.mu.Unlock()
 
-	body := make([]byte, size)
-	_, err = rand.Read(body)
-	require.NoError(t, err)
-	place, written, err := f.write(context.Background(), objectHash, body)
-	require.NoError(t, err)
-	require.Equal(t, []int{1}, written.handoff)
-	f.publish(t, objectHash, place)
+			body := make([]byte, size)
+			_, err = rand.Read(body)
+			require.NoError(t, err)
+			place, written, err := f.write(context.Background(), objectHash, body)
+			require.NoError(t, err)
+			require.Equal(t, []int{1}, written.handoff)
+			f.publish(t, objectHash, place)
 
-	// The owner is back without the shard, and parity takes the request and
-	// never answers.
-	f.bc.mu.Lock()
-	f.bc.down[owners[1]] = false
-	f.bc.stalled[owners[2]] = true
-	f.bc.mu.Unlock()
+			// The owner is back without the shard, and parity takes the request and
+			// never answers.
+			f.bc.mu.Lock()
+			f.bc.down[owners[1]] = false
+			f.bc.stalled[owners[2]] = true
+			f.bc.mu.Unlock()
 
-	start := int64(10 + 511*4096)
-	end := start + 4095
-	req := objectRequest(http.MethodGet, "k", "")
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	ctx, cancel := context.WithTimeout(req.Context(), 5*time.Second)
-	defer cancel()
+			start := int64(10 + 511*4096)
+			end := start + 4095
+			req := objectRequest(http.MethodGet, "k", "")
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+			ctx, cancel := context.WithTimeout(req.Context(), 5*time.Second)
+			defer cancel()
 
-	w := httptest.NewRecorder()
-	GetObject(f.mc, f.bc, f.ring, testCache(), f.cfg).ServeHTTP(w, req.WithContext(ctx))
+			w := httptest.NewRecorder()
+			GetObject(f.mc, f.bc, f.ring, testCache(), f.cfg).ServeHTTP(w, req.WithContext(ctx))
 
-	require.NoError(t, ctx.Err(), "the read waited on the stalled parity node")
-	require.Equal(t, http.StatusPartialContent, w.Code)
-	assert.Equal(t, body[start:end+1], w.Body.Bytes())
+			require.NoError(t, ctx.Err(), "the read waited on the stalled parity node")
+			require.Equal(t, http.StatusPartialContent, w.Code)
+			assert.Equal(t, body[start:end+1], w.Body.Bytes())
+		})
+	}
 }

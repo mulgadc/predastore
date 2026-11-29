@@ -270,6 +270,8 @@ parity = 1    # parity shards; data + parity must not exceed the blob node count
                             # node down does not refuse writes; repair closes the gap
 # hinted_handoff  = false   # put a shard its owner refuses on the next node along the
                             # ring, so the stripe is complete when the write is acked
+# stream_range_reads = false  # read both shard pieces of a short ranged GET across a
+                            # block at once instead of one after the other
 
 # [repair]                  # restore shards a node holds at a stale generation
 # enabled          = false

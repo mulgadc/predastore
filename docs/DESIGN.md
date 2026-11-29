@@ -753,6 +753,7 @@ data   = 2
 parity = 1
 # degraded_writes = true        # on; false refuses a write short of K+M. See §8
 # hinted_handoff  = true        # on; false leaves the stripe short instead. See §8
+# stream_range_reads = false    # off; true reads both pieces of a short ranged GET across a block at once
 
 # [repair]                      # restore shards held at a stale generation; see §9
 # enabled          = true       # on wherever the host runs a blob node

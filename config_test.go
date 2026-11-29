@@ -115,3 +115,15 @@ func TestEveryBlobNodeTakesADistinctCompactionSlot(t *testing.T) {
 	assert.Equal(t, 0, slot)
 	assert.Equal(t, 1, slots)
 }
+
+// TestStreamRangeReadsReachTheGate pins the wiring from the file to the gate:
+// absent is off, and true reaches the gate's RS settings.
+func TestStreamRangeReadsReachTheGate(t *testing.T) {
+	t.Parallel()
+	c := twoHostCluster()
+	assert.False(t, gateConfig(c, c.Hosts[0], c.Hosts[0].Nodes[0], nil, nil).RS.StreamRangeReads)
+
+	on := true
+	c.RS.StreamRangeReads = &on
+	assert.True(t, gateConfig(c, c.Hosts[0], c.Hosts[0].Nodes[0], nil, nil).RS.StreamRangeReads)
+}

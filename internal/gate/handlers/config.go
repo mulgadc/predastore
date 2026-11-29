@@ -30,6 +30,10 @@ type Config struct {
 	// read path and repair find it without a hint to store.
 	HintedHandoff bool
 
+	// StreamRangeReads reads the two pieces of a short ranged GET that crosses
+	// a block at the same time. The response is written only once both are in.
+	StreamRangeReads bool
+
 	// Buckets are the config-defined buckets: static, known at startup, and
 	// never removed.
 	Buckets []BucketConfig

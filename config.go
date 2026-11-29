@@ -207,6 +207,7 @@ func gateConfig(
 		RS: gate.RS{
 			Data: c.RS.Data, Parity: c.RS.Parity,
 			DegradedWrites: c.RS.DegradedWritesEnabled(), HintedHandoff: c.RS.HintedHandoffEnabled(),
+			StreamRangeReads: c.RS.StreamRangeReadsEnabled(),
 		},
 		Buckets:     bucketConfigs(c),
 		Auth:        authEntries(c),

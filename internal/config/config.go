@@ -161,6 +161,11 @@ type RS struct {
 	// along the ring, so the stripe is complete when the write is acknowledged
 	// rather than only durable. Repair returns it to its owner afterwards.
 	HintedHandoff *bool `toml:"hinted_handoff"`
+
+	// StreamRangeReads reads the two shard pieces of a short ranged GET that
+	// crosses a block at the same time rather than one after the other.
+	// Absent means off while it is measured.
+	StreamRangeReads *bool `toml:"stream_range_reads"`
 }
 
 // DegradedWritesEnabled reports whether a write may be acknowledged short of
@@ -177,6 +182,10 @@ func (r RS) DegradedWritesEnabled() bool { return r.DegradedWrites == nil || *r.
 // next node along the ring. Absent means on. It is inert on a cluster whose
 // stripe spans every node, which has no spare to hand off to.
 func (r RS) HintedHandoffEnabled() bool { return r.HintedHandoff == nil || *r.HintedHandoff }
+
+// StreamRangeReadsEnabled reports whether a two-piece ranged GET reads its
+// pieces at once. Absent means off.
+func (r RS) StreamRangeReadsEnabled() bool { return r.StreamRangeReads != nil && *r.StreamRangeReads }
 
 // Repair tunes the background sweep that restores shards a blob node owns but
 // does not hold at the generation its object's record names. It is on by

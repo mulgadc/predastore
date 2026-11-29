@@ -144,7 +144,12 @@ func serveObject(
 			data, rErr = readRangeHedged(ctx, bc, cfg, objectHash, place, shardIdx, at, end-start+1, handoff)
 			parts = [][]byte{data}
 		case end-start+1 <= min(lay.blockSize, directRangeLimit):
-			parts, rErr = readPieces(ctx, bc, cfg, objectHash, place, lay.pieces(start, end), handoff)
+			pieces := lay.pieces(start, end)
+			if cfg.StreamRangeReads && len(pieces) == 2 {
+				parts, rErr = readPiecesConcurrently(ctx, bc, cfg, objectHash, place, pieces, handoff)
+			} else {
+				parts, rErr = readPieces(ctx, bc, cfg, objectHash, place, pieces, handoff)
+			}
 		default:
 			tried = false
 		}
@@ -214,6 +219,40 @@ func readPieces(
 			return nil, err
 		}
 		parts[i] = data
+	}
+	return parts, nil
+}
+
+// readPiecesConcurrently reads every piece at once, each with the hedge, and
+// returns them in order once all are in. The first failure cancels the rest
+// and is returned, so the caller still falls back before any byte is written.
+func readPiecesConcurrently(
+	ctx context.Context, bc BlobClient, cfg Config, objectHash [32]byte,
+	place ObjectToShardNodes, pieces []piece, handoff config.NodeID,
+) ([][]byte, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type result struct {
+		index int
+		data  []byte
+		err   error
+	}
+	results := make(chan result, len(pieces))
+	for i, p := range pieces {
+		go func() {
+			data, err := readRangeHedged(ctx, bc, cfg, objectHash, place, p.shard, p.at, p.length, handoff)
+			results <- result{index: i, data: data, err: err}
+		}()
+	}
+
+	parts := make([][]byte, len(pieces))
+	for range pieces {
+		res := <-results
+		if res.err != nil {
+			return nil, res.err
+		}
+		parts[res.index] = res.data
 	}
 	return parts, nil
 }
