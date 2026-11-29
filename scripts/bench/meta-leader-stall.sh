@@ -9,8 +9,11 @@
 # STALL_SECONDS. Only meta directories are on the devices, so the result is the
 # meta plane's alone.
 #
-# It reports each PUT and exits 0 when PUTs answer 200 again within
-# RESUME_BOUND seconds of the stall's start, while the device is still held.
+# Fresh PUTs start through each healthy gate every 250 ms, and one writer
+# overwrites one key. It exits 0 when a PUT started during the stall answers 200
+# before the resume and within RESUME_BOUND seconds of the suspend, every
+# acknowledged key reads back byte-identical, and the overwritten key holds the
+# last acknowledged body or a later attempt.
 #
 # Usage:  scripts/bench/meta-leader-stall.sh
 # Needs:  passwordless sudo (dmsetup, losetup, mkfs.ext4, mount), curl 7.75+
@@ -45,6 +48,7 @@ declare -A META=([1]=2 [2]=5 [3]=8 [4]=11)
 now_ms() { date +%s%3N; }
 dev_name() { echo "pstall-host-$1"; }
 
+# shellcheck disable=SC2317 # reached through the EXIT trap
 cleanup() {
     set +e
     for h in "${!META[@]}"; do
@@ -99,8 +103,8 @@ leader_host() {
     done
 }
 
-s3() { # s3 <host> <method> <path> [body file]
-    local args=(-s -o /dev/null -w '%{http_code}' --max-time 30 --cacert "$PREDA_DIR/server.pem"
+s3() { # s3 <host> <method> <path> [body file] [output file]; MAX_TIME bounds it
+    local args=(-s -o "${5:-/dev/null}" -w '%{http_code}' --max-time "${MAX_TIME:-30}" --cacert "$PREDA_DIR/server.pem"
         --aws-sigv4 "aws:amz:$REGION:s3" --user "$KEY:$SECRET" -X "$2")
     [ -n "${4:-}" ] && args+=(--data-binary "@$4" -H "x-amz-content-sha256: UNSIGNED-PAYLOAD")
     curl "${args[@]}" "https://10.11.12.$1:$GATE_PORT$3"
@@ -118,49 +122,104 @@ echo "meta leader: replica ${META[$LEADER]} on host $LEADER"
 code=$(s3 1 PUT "/$BUCKET")
 [ "$code" = 200 ] || { echo "create bucket answered $code" >&2; exit 2; }
 head -c 4096 /dev/urandom > "$WORK/body"
+mkdir -p "$WORK/over" "$WORK/get"
 
-# One writer per gate on the hosts that keep their drive.
+# Probes: a fresh PUT through each healthy gate every 250 ms, each limited to
+# 4 s, so a blocked request never hides a recovery. One line per probe:
+# "<start ms> <duration ms> <host> <status> <key>".
 WORKERS=()
+GATES=()
 for h in "${!META[@]}"; do
-    [ "$h" = "$LEADER" ] && continue
+    [ "$h" = "$LEADER" ] || GATES+=("$h")
+done
+for h in "${GATES[@]}"; do
     (
         i=0
         while :; do
-            start=$(now_ms)
-            code=$(s3 "$h" PUT "/$BUCKET/h$h-$i" "$WORK/body" || true)
-            echo "$start $(($(now_ms) - start)) $h $code" >> "$OUT/puts.txt"
+            (
+                key="p-h$h-$i"
+                start=$(now_ms)
+                code=$(MAX_TIME=4 s3 "$h" PUT "/$BUCKET/$key" "$WORK/body" || true)
+                echo "$start $(($(now_ms) - start)) $h $code $key" >> "$OUT/probes.txt"
+            ) &
             i=$((i + 1))
-            sleep 0.2
+            sleep 0.25
         done
     ) &
     WORKERS+=("$!")
 done
 
+# One writer overwrites one key with numbered bodies: "<start> <dur> <status> <n>".
+(
+    n=0
+    while :; do
+        echo "same-$n" > "$WORK/over/$n"
+        start=$(now_ms)
+        code=$(s3 "${GATES[0]}" PUT "/$BUCKET/same" "$WORK/over/$n" || true)
+        echo "$start $(($(now_ms) - start)) $code $n" >> "$OUT/overwrites.txt"
+        n=$((n + 1))
+        sleep 0.25
+    done
+) &
+WORKERS+=("$!")
+
 sleep 5
-STALL_START=$(now_ms)
 sudo dmsetup suspend --nolockfs "$(dev_name "$LEADER")"
-echo "held host $LEADER's meta device at $STALL_START for ${STALL_SECONDS}s"
+STALL_START=$(now_ms)
+echo "held host $LEADER's meta device from $STALL_START for ${STALL_SECONDS}s"
 sleep "$STALL_SECONDS"
+RESUME_AT=$(now_ms)
 sudo dmsetup resume "$(dev_name "$LEADER")"
-STALL_END=$(now_ms)
 sleep 10
 kill "${WORKERS[@]}" 2> /dev/null || true
-wait 2> /dev/null || true
 WORKERS=()
+wait 2> /dev/null || true
 
-echo "new leader: host $(leader_host)"
-sort -n "$OUT/puts.txt" > "$OUT/puts.sorted"
-awk -v s="$STALL_START" -v e="$STALL_END" -v bound="$RESUME_BOUND" '
-    { t = ($1 - s) / 1000 }
+echo "leader afterwards: host $(leader_host)"
+sort -n "$OUT/probes.txt" > "$OUT/probes.sorted"
+verdict=0
+awk -v s="$STALL_START" -v e="$RESUME_AT" -v bound="$RESUME_BOUND" '
     $1 < s { before++; if ($4 == 200) before_ok++; next }
-    $1 < e { during++; if ($4 == 200) { during_ok++; done = ($1 + $2 - s) / 1000; if (first == "" || done < first) first = done } else failed++; next }
+    $1 < e { during++
+             if ($4 == 200) { during_ok++; done = $1 + $2; if (done <= e && (first == "" || done < first)) first = done }
+             else failed++
+             next }
     { after++; if ($4 == 200) after_ok++ }
     END {
-        printf "before the stall: %d of %d PUTs answered 200\n", before_ok, before
-        printf "during the stall: %d of %d answered 200, %d failed\n", during_ok, during, failed
-        printf "after the stall:  %d of %d answered 200\n", after_ok, after
-        if (first == "") { print "no PUT started during the stall answered 200"; exit 1 }
-        printf "first 200 during the stall completed %.1f s after it began\n", first
-        if (first > bound) { printf "FAIL: writes resumed after %.1f s, bound %d s\n", first, bound; exit 1 }
+        printf "probes before the stall: %d of %d answered 200\n", before_ok, before
+        printf "probes started during:   %d of %d answered 200, %d did not\n", during_ok, during, failed
+        printf "probes after the resume: %d of %d answered 200\n", after_ok, after
+        if (first == "") { print "FAIL: no probe started during the stall answered 200 before the resume"; exit 1 }
+        t = (first - s) / 1000
+        printf "first 200 completed %.1f s into the stall\n", t
+        if (t > bound) { printf "FAIL: writes resumed after %.1f s, bound %d s\n", t, bound; exit 1 }
         printf "PASS: writes resumed within %d s while the leader was held\n", bound
-    }' "$OUT/puts.sorted"
+    }' "$OUT/probes.sorted" || verdict=1
+
+# Every acknowledged key reads back byte-identical.
+bad=0
+checked=0
+while read -r _ _ h code key; do
+    [ "$code" = 200 ] || continue
+    checked=$((checked + 1))
+    got=$(s3 "$h" GET "/$BUCKET/$key" "" "$WORK/get/out" || true)
+    if [ "$got" != 200 ] || ! cmp -s "$WORK/body" "$WORK/get/out"; then
+        echo "readback of $key: status $got, body differs or missing"
+        bad=$((bad + 1))
+    fi
+done < "$OUT/probes.sorted"
+echo "readback: $((checked - bad)) of $checked acknowledged probes read back byte-identical"
+[ "$bad" = 0 ] || verdict=1
+
+# The overwritten key holds the last acknowledged body or a later attempt.
+last_ok=$(awk '$3 == 200 { n = $4 } END { print (n == "" ? -1 : n) }' "$OUT/overwrites.txt")
+last_try=$(awk '{ n = $4 } END { print n }' "$OUT/overwrites.txt")
+got=$(s3 "${GATES[0]}" GET "/$BUCKET/same" "" "$WORK/get/same" || true)
+held=$(sed -n 's/^same-\([0-9]*\)$/\1/p' "$WORK/get/same" 2> /dev/null)
+acked=$(awk '$3 == 200' "$OUT/overwrites.txt" | wc -l)
+echo "overwrites: $acked of $(wc -l < "$OUT/overwrites.txt") acknowledged; last acknowledged $last_ok, last tried $last_try, key holds ${held:-nothing} (status $got)"
+if [ "$got" != 200 ] || [ -z "$held" ] || [ "$held" -lt "$last_ok" ] || [ "$held" -gt "$last_try" ]; then
+    echo "FAIL: the overwritten key does not hold the last acknowledged body or a later attempt"
+    verdict=1
+fi
+exit "$verdict"
