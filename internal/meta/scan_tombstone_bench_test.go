@@ -84,3 +84,30 @@ func BenchmarkScanUnlimited(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkScanUnlimitedValueLog reads every row under a prefix whose values
+// are above badger's inline threshold, so each value comes from the value log.
+func BenchmarkScanUnlimitedValueLog(b *testing.B) {
+	const n = 64
+	db := newTestDB(b)
+	value := make([]byte, 2<<20)
+	for i := range n {
+		dbSet(b, db, fmt.Appendf(nil, "p/%04d", i), value)
+	}
+	fsm := NewFSM(db)
+	for b.Loop() {
+		rows := 0
+		if err := fsm.Scan("p/", func(_ string, v []byte) error {
+			if len(v) != len(value) {
+				return fmt.Errorf("value of %d bytes", len(v))
+			}
+			rows++
+			return nil
+		}); err != nil {
+			b.Fatal(err)
+		}
+		if rows != n {
+			b.Fatalf("scan returned %d rows, want %d", rows, n)
+		}
+	}
+}
