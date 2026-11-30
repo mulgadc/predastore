@@ -304,7 +304,8 @@ func conditionalWrite(w http.ResponseWriter, r *http.Request, p *conditionalPut)
 			}
 
 		default:
-			slog.WarnContext(ctx, "Conditional write outcome unknown; fencing its intent", "error", err)
+			slog.WarnContext(ctx, "Conditional write outcome unknown; fencing its intent",
+				"bucket", p.bucket, "key", p.key, "epoch", fmt.Sprintf("%016x", id.Epoch), "error", err)
 			resolveUnknown(ctx, w, r, p, id, intent, committed, pendingRow, record, written, place)
 			return
 		}
@@ -354,24 +355,31 @@ func resolveUnknown(
 		return
 	}
 	result, decided, err := FenceIntent(ctx, p.mc, id, pendingRow)
+	epoch := fmt.Sprintf("%016x", id.Epoch)
 	switch {
 	case result == FenceCommitted:
+		slog.InfoContext(ctx, fenceDecidedMessage, "epoch", epoch, "result", result)
 		finishCommitted(ctx, w, r, p, id, decided, written, place)
 		return
 	case result == FenceGone && placedRecord(ctx, p, record):
+		slog.InfoContext(ctx, fenceDecidedMessage, "epoch", epoch, "result", result)
 		finishCommitted(ctx, w, r, p, id, committed, written, place)
 		return
 	}
 	telemetry.RecordObjectWrite(ctx, telemetry.WriteOutcomeFailed, telemetry.WriteReasonMeta)
 	switch result {
 	case FenceApplied, FenceAborted:
+		slog.InfoContext(ctx, fenceDecidedMessage, "epoch", epoch, "result", result)
 		abandonIntent(ctx, p, id, intent)
 		HandleError(w, r, model.NewS3Error(model.ErrInternalError, "metadata outcome unknown; the write was aborted", 500))
 	default:
-		slog.ErrorContext(ctx, "Conditional write left undecided for the reaper", "result", result, "error", err)
+		slog.ErrorContext(ctx, "Conditional write left undecided for the reaper",
+			"bucket", p.bucket, "key", p.key, "epoch", epoch, "result", result, "error", err)
 		HandleError(w, r, model.NewS3Error(model.ErrInternalError, "metadata outcome unknown", 500))
 	}
 }
+
+const fenceDecidedMessage = "Conditional write outcome decided by its fence"
 
 // placedRecord reports whether the leader holds exactly this write's record at
 // its target. The record carries the write's own epoch, so no other write can

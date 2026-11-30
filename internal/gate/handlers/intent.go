@@ -313,6 +313,22 @@ const (
 	FenceGone
 )
 
+// String names the result in a log line.
+func (r FenceResult) String() string {
+	switch r {
+	case FenceApplied:
+		return "applied"
+	case FenceCommitted:
+		return "committed"
+	case FenceAborted:
+		return "aborted"
+	case FenceGone:
+		return "gone"
+	default:
+		return "unknown"
+	}
+}
+
 // FenceIntent moves a pending intent to aborted, so its write can never
 // publish, and answers the intent as it now stands. pending is the stored row
 // exactly as read; a row whose bytes differ is reported, never overwritten.

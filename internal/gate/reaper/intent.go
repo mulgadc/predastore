@@ -142,6 +142,7 @@ func (s *Service) settleIntent(ctx context.Context, t intentTask, now time.Time)
 	if err := s.cfg.Meta.Delete(ctx, t.id.Key()); err != nil {
 		return false, fmt.Errorf("drop settled intent: %w", err)
 	}
+	slog.InfoContext(ctx, "Reaper settled intent", "epoch", fmt.Sprintf("%016x", t.id.Epoch), "state", in.State)
 
 	return true, nil
 }
