@@ -791,7 +791,9 @@ func writeHeld(ctx context.Context, p *conditionalPut, writeIntent func() error)
 				unheld++
 			}
 		}
-		unheld += result.landedCount() - result.holding
+		// A handed-off shard is unheld by design, so only an owner that took
+		// its shard without holding it shows a node without held writes.
+		unheld += result.landedCount() - len(result.handoff) - result.holding
 		return result, true, shortfall(result.holding, unheld, cfg, firstErr)
 	}
 	return result, true, nil
@@ -802,6 +804,9 @@ func writeHeld(ctx context.Context, p *conditionalPut, writeIntent func() error)
 func shortfall(holding, unheld int, cfg Config, firstErr error) error {
 	if holding+unheld >= cfg.MinShards() {
 		return fmt.Errorf("%w: %d of %d held", errHoldShortfall, holding, cfg.MinShards())
+	}
+	if firstErr == nil {
+		return fmt.Errorf("%w: %d of %d shards held", errShardWriteFloor, holding, cfg.MinShards())
 	}
 	return fmt.Errorf("%w: %d of %d shards held: %w", errShardWriteFloor, holding, cfg.MinShards(), firstErr)
 }

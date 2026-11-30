@@ -121,7 +121,10 @@ type hookBlob struct {
 	unsupported map[config.NodeID]bool
 	unreachable map[config.NodeID]bool
 	notHolding  bool
-	abortFails  map[config.NodeID]bool
+	// sendFails makes a node's registered held stream fail before it reads
+	// any body byte.
+	sendFails  map[config.NodeID]bool
+	abortFails map[config.NodeID]bool
 	// commitGate, when set, holds every commit until it is closed, and
 	// commitReached is closed when the first commit arrives.
 	commitGate    chan struct{}
@@ -141,16 +144,21 @@ func (b *hookBlob) OpenHeldPut(ctx context.Context, node config.NodeID, req blob
 	if err != nil {
 		return nil, err
 	}
-	return &hookHeld{HeldPut: hp, b: b}, nil
+	return &hookHeld{HeldPut: hp, b: b, node: node}, nil
 }
 
 type hookHeld struct {
 	HeldPut
 
-	b *hookBlob
+	b    *hookBlob
+	node config.NodeID
 }
 
 func (h *hookHeld) Send(ctx context.Context, body io.Reader) (*blob.PutResponse, error) {
+	if h.b.sendFails[h.node] {
+		h.Abandon()
+		return nil, errInjected
+	}
 	resp, err := h.HeldPut.Send(ctx, body)
 	if err == nil && h.b.notHolding {
 		resp.Holding = false
@@ -986,6 +994,32 @@ func TestAShortfallOfHeldShardsIsNotImplemented(t *testing.T) {
 	rr = h.condPut("lock", body1, ifNoneMatchAll)
 	require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
 	h.requireBody("lock", body1)
+}
+
+// An owner that registers and then fails before any body byte, with its
+// shard handed off, leaves the write below a full-stripe held floor. Every
+// node supports held writes, so the answer is the write error, not 501.
+// Verifies: Q-68.
+func TestAHandedOffShardBelowTheHeldFloorIsAWriteError(t *testing.T) {
+	h := newCondHarness(t, rsProfiles[0])
+	h.cfg.DegradedWrites = false
+	hash := model.ObjectHash("bkt", "lock")
+	owners := h.owners(hash)
+	handoff := handoffNode(h.ring, h.cfg, hash)
+	require.NotZero(t, handoff)
+	h.hb.sendFails = map[config.NodeID]bool{owners[1]: true}
+	written := h.recordIntents()
+
+	rr := h.condPut("lock", body1, ifNoneMatchAll)
+
+	require.Equal(t, http.StatusInternalServerError, rr.Code, "body: %s", rr.Body.String())
+	assert.Contains(t, rr.Body.String(), "<Code>InternalError</Code>")
+	assert.Contains(t, h.log.all(), fmt.Sprintf("put %d/1", handoff), "the shard was not handed off")
+	assert.Equal(t, http.StatusNotFound, h.get("lock").Code)
+	assert.Empty(t, h.intents())
+	ids := written()
+	require.Len(t, ids, 1)
+	h.requireNothingPrepared(ids[0], Intent{Nodes: owners, Handoff: handoff})
 }
 
 func requirePreconditionFailedRR(t *testing.T, rr *httptest.ResponseRecorder) {
