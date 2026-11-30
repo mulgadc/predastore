@@ -538,9 +538,10 @@ func TestIfMatchWhoseCurrentObjectNeverHoldsStillConflicts(t *testing.T) {
 	etag, current := h.mustPutVersion("lock", body1)
 	listingKey := TableKey(model.TableObjects, objectARN("bkt", "lock"))
 	versioningKey := TableKey(model.TableBucketVersioning, "bkt")
+	bucketKey := TableKey(model.TableBuckets, "bkt")
 	replaced := 0
 	h.hm.beforeLeaderGet = func(key string) {
-		if key == listingKey || key == versioningKey || strings.HasPrefix(key, IntentPrefix) {
+		if key == listingKey || key == versioningKey || key == bucketKey || strings.HasPrefix(key, IntentPrefix) {
 			return
 		}
 		named := current

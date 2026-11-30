@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
@@ -135,6 +136,7 @@ type conditionalPut struct {
 	mc     MetaClient
 	bc     BlobClient
 	ring   *placement.Ring
+	cache  *BucketCache
 	cfg    Config
 	bucket string
 	key    string
@@ -147,6 +149,8 @@ type conditionalPut struct {
 	seal  func(place *ObjectToShardNodes) error
 	ebs   bool
 	phase time.Time
+	// bucketCheck pins the bucket record the write was authorized against.
+	bucketCheck meta.TxnCheck
 }
 
 // currentObject is what the transaction checks: the rows a read resolves,
@@ -164,6 +168,11 @@ type currentObject struct {
 // transaction that applies only to the state the condition was evaluated against.
 func conditionalWrite(w http.ResponseWriter, r *http.Request, p *conditionalPut) {
 	ctx := r.Context()
+	var err error
+	if p.bucketCheck, err = pinBucket(ctx, p.mc, p.cache, p.bucket, authorizedBucketFrom(ctx)); err != nil {
+		HandleError(w, r, err)
+		return
+	}
 	st, err := readWriteState(ctx, p.mc, p.bucket, p.key, nil)
 	if err != nil {
 		answerReadError(w, r, err)
@@ -262,6 +271,13 @@ func conditionalWrite(w http.ResponseWriter, r *http.Request, p *conditionalPut)
 				abandonIntent(ctx, p, id, intent)
 				telemetry.RecordObjectWrite(ctx, telemetry.WriteOutcomeFailed, telemetry.WriteReasonMeta)
 				HandleError(w, r, model.NewS3Error(model.ErrInternalError, "the write was fenced before it committed", 500))
+				return
+			}
+			if checkFailed(current, p.bucketCheck) {
+				// The bucket was deleted, and perhaps recreated by another owner.
+				abandonIntentIf(ctx, p, id, intent)
+				telemetry.RecordObjectWrite(ctx, telemetry.WriteOutcomeFailed, telemetry.WriteReasonMeta)
+				HandleError(w, r, model.ErrNoSuchBucketError.WithResource(p.bucket))
 				return
 			}
 			mismatches++
@@ -447,6 +463,48 @@ func holdsValue(current []meta.TxnValue, key string, want []byte) bool {
 	return false
 }
 
+// checkFailed reports whether a mismatch's answer shows the check's key no
+// longer as the check pinned it.
+func checkFailed(current []meta.TxnValue, c meta.TxnCheck) bool {
+	for _, v := range current {
+		if bytes.Equal(v.Key, c.Key) {
+			if c.Absent {
+				return v.Exists
+			}
+			return !v.Exists || v.Oversized || !bytes.Equal(v.Value, c.Value)
+		}
+	}
+	return false
+}
+
+// pinBucket reads the bucket record from the leader and the check that pins
+// it. A record that is gone, or is not the one the request was authorized
+// against, means the bucket the caller addressed no longer exists.
+func pinBucket(ctx context.Context, mc MetaClient, cache *BucketCache, bucket string, authorized *model.BucketMetadata) (meta.TxnCheck, error) {
+	stored := TableKey(model.TableBuckets, bucket)
+	declared := cache != nil && cache.isDeclared(bucket)
+	row, err := mc.LeaderGet(ctx, stored)
+	switch {
+	case errors.Is(err, meta.ErrNotFound) && declared:
+		return meta.TxnCheck{Key: []byte(stored), Absent: true}, nil
+	case errors.Is(err, meta.ErrNotFound):
+		return meta.TxnCheck{}, model.ErrNoSuchBucketError.WithResource(bucket)
+	case err != nil:
+		return meta.TxnCheck{}, model.NewS3Error(model.ErrInternalError, err.Error(), 500)
+	}
+	if authorized != nil && !declared {
+		var rec model.BucketMetadata
+		if err := gob.NewDecoder(bytes.NewReader(row)).Decode(&rec); err != nil {
+			return meta.TxnCheck{}, model.NewS3Error(model.ErrInternalError, "failed to decode bucket metadata: "+err.Error(), 500)
+		}
+		if rec.AccountID != authorized.AccountID || rec.OwnerID != authorized.OwnerID ||
+			!rec.CreationDate.Equal(authorized.CreationDate) {
+			return meta.TxnCheck{}, model.ErrNoSuchBucketError.WithResource(bucket)
+		}
+	}
+	return meta.TxnCheck{Key: []byte(stored), Value: row}, nil
+}
+
 // releaseOf is the generation a write displaces. A versioned write displaces
 // nothing: the version it follows is a different shard set and stays live.
 func releaseOf(displaced []byte, mine uint64, target writeTarget) *IntentRelease {
@@ -613,7 +671,7 @@ func conditionalTxn(
 	p *conditionalPut, id IntentID, cur currentObject, record []byte, place ObjectToShardNodes,
 	pendingRow []byte, committed Intent,
 ) ([]meta.TxnCheck, []meta.TxnWrite, error) {
-	checks := cur.checks
+	checks := append(slices.Clip(cur.checks), p.bucketCheck)
 	writes := []meta.TxnWrite{
 		{Key: []byte(TableKey(model.TableObjects, string(p.target.hash[:]))), Value: record},
 	}
@@ -636,7 +694,7 @@ func conditionalTxn(
 		if err != nil {
 			return nil, nil, err
 		}
-		checks = append(slices.Clip(checks), meta.TxnCheck{Key: []byte(id.Key()), Value: pendingRow})
+		checks = append(checks, meta.TxnCheck{Key: []byte(id.Key()), Value: pendingRow})
 		writes = append(writes, meta.TxnWrite{Key: []byte(id.Key()), Value: committedRow})
 	}
 	return checks, writes, nil

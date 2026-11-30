@@ -1,15 +1,24 @@
 package gate
 
 import (
+	"bytes"
+	"context"
 	"encoding/xml"
 	"fmt"
+	"maps"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strings"
+	"sync"
 	"testing"
 
+	"github.com/mulgadc/bluebottle/pkg/iampolicy"
 	"github.com/mulgadc/predastore/internal/config"
+	"github.com/mulgadc/predastore/internal/gate/auth"
 	"github.com/mulgadc/predastore/internal/gate/handlers"
 	"github.com/mulgadc/predastore/internal/gate/model"
+	"github.com/mulgadc/predastore/internal/meta"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -307,4 +316,153 @@ func TestConditionalPutOfAnEmptyObject(t *testing.T) {
 	rr = g.do(http.MethodPut, sdkPath("lock"), nil, http.Header{"If-None-Match": {"*"}})
 	requirePreconditionFailed(t, rr)
 	g.noIntentLeft()
+}
+
+// pausedMeta holds the first conditional object transaction until the test
+// resumes it. Get answers a stale row where one is set, as a lagging follower.
+type pausedMeta struct {
+	*fakeMeta
+
+	reached, resume chan struct{}
+	once            sync.Once
+	stale           map[string][]byte
+}
+
+func (m *pausedMeta) Get(ctx context.Context, key string) ([]byte, error) {
+	if row, ok := m.stale[key]; ok {
+		return row, nil
+	}
+	return m.fakeMeta.Get(ctx, key)
+}
+
+func (m *pausedMeta) Txn(ctx context.Context, checks []meta.TxnCheck, writes []meta.TxnWrite) (meta.TxnOutcome, []meta.TxnValue, error) {
+	for _, c := range checks {
+		if strings.HasPrefix(string(c.Key), handlers.IntentPrefix) {
+			m.once.Do(func() {
+				close(m.reached)
+				<-m.resume
+			})
+			break
+		}
+	}
+	return m.fakeMeta.Txn(ctx, checks, writes)
+}
+
+// twoAccountGate serves two accounts, each with every S3 action allowed, so
+// only bucket ownership tells them apart.
+type twoAccountGate struct {
+	t      *testing.T
+	server *Server
+	meta   *pausedMeta
+	blob   *memBlob
+}
+
+func newTwoAccountGate(t *testing.T) twoAccountGate {
+	t.Helper()
+	mc := &pausedMeta{fakeMeta: newFakeMeta(t), reached: make(chan struct{}), resume: make(chan struct{}),
+		stale: map[string][]byte{}}
+	blob := newMemBlob()
+	cfg := Config{
+		Region: "ap-southeast-2",
+		Meta:   mc,
+		Blob:   blob,
+		CredProv: &stubCredProvider{creds: map[string]*auth.CredentialResult{
+			keyOwner: {SecretAccessKey: secret, AccountID: acctOwner, PolicyDocuments: []iampolicy.PolicyDocument{allowAllPolicy}},
+			keyOther: {SecretAccessKey: secret, AccountID: acctOther, PolicyDocuments: []iampolicy.PolicyDocument{allowAllPolicy}},
+		}},
+		RS:          RS{Data: 2, Parity: 1},
+		BlobNodeIDs: []config.NodeID{1, 2, 3},
+	}
+	return twoAccountGate{t: t, server: newTestGate(t, cfg), meta: mc, blob: blob}
+}
+
+func (g twoAccountGate) do(accessKey, method, target string, body []byte, header http.Header) *httptest.ResponseRecorder {
+	g.t.Helper()
+	req := httptest.NewRequest(method, target, bytes.NewReader(body))
+	req.ContentLength = int64(len(body))
+	maps.Copy(req.Header, header)
+	signTestReq(g.t, req, body, accessKey, secret, "ap-southeast-2", "s3")
+	rr := httptest.NewRecorder()
+	g.server.ServeHTTP(rr, req)
+	return rr
+}
+
+// requireNothingOf fails when any row, intent or shard of the key is left.
+func (g twoAccountGate) requireNothingOf(bucket, key string) {
+	g.t.Helper()
+	hash := model.ObjectHash(bucket, key)
+	assert.NotContains(g.t, g.meta.rows, handlers.TableKey(model.TableObjects, string(hash[:])))
+	assert.NotContains(g.t, g.meta.rows, handlers.TableKey(model.TableObjects, "arn:aws:s3:::"+bucket+"/"+key))
+	for k := range g.meta.rows {
+		assert.NotContains(g.t, k, handlers.IntentPrefix, "an intent row outlived its write")
+	}
+	g.blob.mu.Lock()
+	defer g.blob.mu.Unlock()
+	for id := range g.blob.prepared {
+		assert.NotEqual(g.t, hash, id.key, "a prepared shard outlived its write")
+	}
+	for id := range g.blob.live {
+		assert.NotEqual(g.t, hash, id.key, "a shard of the refused write is live")
+	}
+}
+
+// A conditional create authorized against one account's bucket never
+// publishes into a bucket of the same name that another account created
+// while the write was in flight, and its shards are aborted.
+// Verifies: Q-68.
+func TestConditionalPutDoesNotCrossABucketRecreatedByAnotherAccount(t *testing.T) {
+	g := newTwoAccountGate(t)
+	rr := g.do(keyOwner, http.MethodPut, "/shared", nil, nil)
+	require.Equal(t, http.StatusOK, rr.Code, "create: %s", rr.Body.String())
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- g.do(keyOwner, http.MethodPut, "/shared/lock", []byte("from account A"),
+			http.Header{"If-None-Match": {"*"}})
+	}()
+	select {
+	case <-g.meta.reached:
+	case rr := <-done:
+		t.Fatalf("the write answered %d before its transaction: %s", rr.Code, rr.Body.String())
+	}
+
+	rr = g.do(keyOwner, http.MethodDelete, "/shared", nil, nil)
+	require.Equal(t, http.StatusNoContent, rr.Code, "delete: %s", rr.Body.String())
+	rr = g.do(keyOther, http.MethodPut, "/shared", nil, nil)
+	require.Equal(t, http.StatusOK, rr.Code, "recreate: %s", rr.Body.String())
+	close(g.meta.resume)
+
+	rr = <-done
+	assert.Equal(t, http.StatusNotFound, rr.Code, "body: %s", rr.Body.String())
+	assert.Contains(t, rr.Body.String(), "<Code>NoSuchBucket</Code>")
+	g.requireNothingOf("shared", "lock")
+	rr = g.do(keyOther, http.MethodGet, "/shared/lock", nil, nil)
+	assert.Equal(t, http.StatusNotFound, rr.Code, "body: %s", rr.Body.String())
+	assert.Contains(t, rr.Body.String(), "<Code>NoSuchKey</Code>")
+}
+
+// A write authorized against a stale copy of a bucket record, which the
+// leader already holds for another account, is refused before any shard moves.
+// Verifies: Q-68.
+func TestConditionalPutAuthorizedOnAStaleBucketRecordIsRefused(t *testing.T) {
+	g := newTwoAccountGate(t)
+	rr := g.do(keyOwner, http.MethodPut, "/shared", nil, nil)
+	require.Equal(t, http.StatusOK, rr.Code, "create: %s", rr.Body.String())
+	bucketKey := handlers.TableKey(model.TableBuckets, "shared")
+	former := g.meta.rows[bucketKey]
+	rr = g.do(keyOwner, http.MethodDelete, "/shared", nil, nil)
+	require.Equal(t, http.StatusNoContent, rr.Code, "delete: %s", rr.Body.String())
+	rr = g.do(keyOther, http.MethodPut, "/shared", nil, nil)
+	require.Equal(t, http.StatusOK, rr.Code, "recreate: %s", rr.Body.String())
+	g.meta.stale[bucketKey] = former
+	close(g.meta.resume)
+	mutations := g.blob.mutationCount()
+
+	rr = g.do(keyOwner, http.MethodPut, "/shared/lock", []byte("from account A"),
+		http.Header{"If-None-Match": {"*"}})
+
+	assert.Equal(t, http.StatusNotFound, rr.Code, "body: %s", rr.Body.String())
+	assert.Contains(t, rr.Body.String(), "<Code>NoSuchBucket</Code>")
+	assert.Equal(t, mutations, g.blob.mutationCount(), "a shard moved for a refused write")
+	g.requireNothingOf("shared", "lock")
 }

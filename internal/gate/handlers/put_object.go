@@ -91,7 +91,7 @@ func PutObject(mc MetaClient, bc BlobClient, ring *placement.Ring, cache *Bucket
 
 		if conditional {
 			conditionalWrite(w, r, &conditionalPut{
-				mc: mc, bc: bc, ring: ring, cfg: cfg,
+				mc: mc, bc: bc, ring: ring, cache: cache, cfg: cfg,
 				bucket: bucket, key: key, cond: cond,
 				body: io.TeeReader(body, digest), size: size,
 				seal: func(place *ObjectToShardNodes) error {
