@@ -3,13 +3,19 @@ package predastore_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"hash/crc64"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -28,6 +34,7 @@ import (
 	"github.com/mulgadc/predastore/internal/gate/reaper"
 	"github.com/mulgadc/predastore/internal/meta"
 	"github.com/mulgadc/predastore/internal/testcerts"
+	"github.com/pelletier/go-toml/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -331,6 +338,183 @@ func TestS7_AConditionalCreateReadsBackAfterARestartThatRestoresASnapshot(t *tes
 	requireReadsBack(t, c, "in-snapshot", inSnapshot, etagSnap)
 	requireReadsBack(t, c, "after-snapshot", afterSnapshot, etagLog)
 	h.requireCommittedIntents("in-snapshot", "after-snapshot")
+
+	h.reapOnce(2)
+	require.Empty(t, h.intents(), "the pass must drop the committed intents")
+	requireReadsBack(t, c, "in-snapshot", inSnapshot, etagSnap)
+	requireReadsBack(t, c, "after-snapshot", afterSnapshot, etagLog)
+}
+
+// restoreChildEnv names the config file of a host that a child process of
+// the test binary starts, so a replica that stops on a failed restore takes
+// down only the child.
+const restoreChildEnv = "PREDASTORE_RESTORE_CHILD_CONFIG"
+
+const (
+	restoreChildKeyEnv = "PREDASTORE_RESTORE_CHILD_KEY"
+	restoreStopMessage = "meta: restoring a snapshot failed after it wrote to the store"
+)
+
+// runRestoreChild is the child half: it starts the host and expects the
+// replica to stop the process before Run returns.
+func runRestoreChild(t *testing.T, cfgPath string) {
+	cfg, err := config.Load(cfgPath)
+	require.NoError(t, err)
+	secret, err := hex.DecodeString(os.Getenv(restoreChildKeyEnv))
+	require.NoError(t, err)
+	key, err := masterkey.New(secret)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err = predastore.Run(ctx, predastore.Options{Config: cfg, HostID: 1, MasterKey: key})
+	t.Fatalf("the host ran past its failed restore: %v", err)
+}
+
+// newestSnapshotDir is the directory of the newest finished meta snapshot.
+func (h *restartHost) newestSnapshotDir() string {
+	h.t.Helper()
+	newest, dir := uint64(0), ""
+	require.NoError(h.t, filepath.WalkDir(h.cfg.Hosts[0].DataDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Name() != "meta.json" {
+			return err
+		}
+		parent := filepath.Dir(path)
+		if strings.HasSuffix(parent, ".tmp") || filepath.Base(filepath.Dir(parent)) != "snapshots" {
+			return nil
+		}
+		var m struct {
+			Index uint64 `json:"Index"`
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return err
+		}
+		if m.Index >= newest {
+			newest, dir = m.Index, parent
+		}
+		return nil
+	}))
+	require.NotEmpty(h.t, dir, "setup: no finished snapshot")
+	return dir
+}
+
+// restoreFillerKey sorts after every row the host writes.
+func restoreFillerKey(i int) string { return fmt.Sprintf("\xff\xffrestore-filler-%02d", i) }
+
+// breakSnapshotAfterItsRows rewrites the newest snapshot, with a valid
+// checksum, so a restore writes past one badger transaction and then meets a
+// cut frame. It answers a function that puts the snapshot back.
+func (h *restartHost) breakSnapshotAfterItsRows(fillers int) (repair func()) {
+	h.t.Helper()
+	dir := h.newestSnapshotDir()
+	statePath, metaPath := filepath.Join(dir, "state.bin"), filepath.Join(dir, "meta.json")
+	state, err := os.ReadFile(statePath)
+	require.NoError(h.t, err)
+	metaRaw, err := os.ReadFile(metaPath)
+	require.NoError(h.t, err)
+
+	broken := bytes.Clone(state)
+	frame := func(b []byte) {
+		broken = binary.BigEndian.AppendUint32(broken, uint32(len(b)))
+		broken = append(broken, b...)
+	}
+	value := bytes.Repeat([]byte{0x5a}, 1_000_000)
+	for i := range fillers {
+		frame([]byte(restoreFillerKey(i)))
+		frame(value)
+	}
+	broken = binary.BigEndian.AppendUint32(broken, 100)
+	broken = append(broken, "cut"...)
+
+	var m map[string]json.RawMessage
+	require.NoError(h.t, json.Unmarshal(metaRaw, &m))
+	sum := crc64.New(crc64.MakeTable(crc64.ECMA))
+	_, _ = sum.Write(broken)
+	m["CRC"], err = json.Marshal(sum.Sum(nil))
+	require.NoError(h.t, err)
+	m["Size"], err = json.Marshal(len(broken))
+	require.NoError(h.t, err)
+	brokenMeta, err := json.Marshal(m)
+	require.NoError(h.t, err)
+	require.NoError(h.t, os.WriteFile(statePath, broken, 0o600))
+	require.NoError(h.t, os.WriteFile(metaPath, brokenMeta, 0o600))
+
+	return func() {
+		h.t.Helper()
+		require.NoError(h.t, os.WriteFile(statePath, state, 0o600))
+		require.NoError(h.t, os.WriteFile(metaPath, metaRaw, 0o600))
+	}
+}
+
+// startStoppingChild starts the host in a child process and requires the
+// replica to stop it on the failed restore.
+func (h *restartHost) startStoppingChild(secret []byte) {
+	h.t.Helper()
+	raw, err := toml.Marshal(h.cfg)
+	require.NoError(h.t, err)
+	cfgPath := filepath.Join(h.t.TempDir(), "host.toml")
+	require.NoError(h.t, os.WriteFile(cfgPath, raw, 0o600))
+
+	ctx, cancel := context.WithTimeout(h.t.Context(), 60*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, os.Args[0], "-test.run", "^"+h.t.Name()+"$", "-test.timeout=60s")
+	child.Env = append(os.Environ(), restoreChildEnv+"="+cfgPath, restoreChildKeyEnv+"="+hex.EncodeToString(secret))
+	out, err := child.CombinedOutput()
+	var exit *exec.ExitError
+	require.ErrorAs(h.t, err, &exit, "the child did not stop: %s", out)
+	require.Contains(h.t, string(out), restoreStopMessage, "the child stopped for another reason")
+}
+
+// A replica that stops after a part-written snapshot restore starts again on
+// the intact snapshot. A conditional create in the snapshot and one in the
+// log after it read back, and an aged reaper pass leaves both readable.
+// Verifies: ADR-0003:S7, ADR-0003:S11.
+func TestS7_AConditionalCreateReadsBackAfterAnInterruptedSnapshotRestore(t *testing.T) {
+	if cfgPath := os.Getenv(restoreChildEnv); cfgPath != "" {
+		runRestoreChild(t, cfgPath)
+		return
+	}
+	t.Parallel()
+	h := newRestartHost(t)
+	secret := make([]byte, 32)
+	_, err := rand.Read(secret)
+	require.NoError(t, err)
+	h.key, err = masterkey.New(secret)
+	require.NoError(t, err)
+	h.cfg.Meta = config.Meta{SnapshotIntervalSeconds: 1, SnapshotThreshold: 1}
+	c := h.start()
+	createRestartBucket(t, c)
+
+	inSnapshot := []byte("conditional create held in the interrupted snapshot\n")
+	etagSnap := h.conditionalCreate("in-snapshot", inSnapshot)
+	applied := h.appliedIndex()
+	require.Eventually(t, func() bool { return h.snapshotIndex() >= applied },
+		20*time.Second, 20*time.Millisecond, "setup: the replica never snapshotted index %d", applied)
+
+	h.cfg.Meta = config.Meta{}
+	h.restart()
+	afterSnapshot := []byte("conditional create replayed after the interrupted snapshot\n")
+	etagLog := h.conditionalCreate("after-snapshot", afterSnapshot)
+	require.Less(t, h.snapshotIndex(), h.appliedIndex(), "setup: the second create must be after the snapshot")
+	h.stop()
+	h.stop = nil
+
+	repair := h.breakSnapshotAfterItsRows(12)
+	h.startStoppingChild(secret)
+	repair()
+
+	c = h.start()
+	requireReadsBack(t, c, "in-snapshot", inSnapshot, etagSnap)
+	requireReadsBack(t, c, "after-snapshot", afterSnapshot, etagLog)
+	h.requireCommittedIntents("in-snapshot", "after-snapshot")
+	withHostClients(t, h.cfg, func(mc *meta.Client, _ *blob.Client, _ []config.NodeID) {
+		_, err := mc.LeaderGet(t.Context(), restoreFillerKey(0))
+		require.ErrorIs(t, err, meta.ErrNotFound, "the next start must restore the whole intact snapshot")
+	})
 
 	h.reapOnce(2)
 	require.Empty(t, h.intents(), "the pass must drop the committed intents")
