@@ -217,8 +217,10 @@ func formatBlob(k, v []byte) string {
 		// A deferred row is a prepared shard a restart found, kept until the
 		// placement record decides it.
 		key := [generationKeySize]byte(k)
+		var value [preparedValueSize]byte
+		copy(value[:], v)
 		return fmt.Sprintf("%s stamp=%d", formatShardRow("defer ", [shardKeySize]byte(key[1:1+shardKeySize]), v),
-			binary.BigEndian.Uint64(v[indexValueSize:preparedValueSize]))
+			binary.BigEndian.Uint64(value[indexValueSize:]))
 	case len(k) == generationKeySize && len(v) == releasedValueSize && k[0] == releasedPrefix:
 		key, value := [generationKeySize]byte(k), [releasedValueSize]byte(v)
 		hash := hex.EncodeToString(key[1:33])

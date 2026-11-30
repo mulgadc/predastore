@@ -53,7 +53,7 @@ type out struct {
 	mu sync.Mutex
 }
 
-func (o *out) line(format string, args ...any) {
+func (o *out) linef(format string, args ...any) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	fmt.Printf(format+"\n", args...)
@@ -152,20 +152,20 @@ type writer struct {
 func (w *writer) read(ctx context.Context, attempt, try int) (string, int, bool) {
 	status, etag, body, err := do(ctx, w.client, w.t, http.MethodGet, w.endpoint, nil, nil)
 	if err != nil {
-		w.out.line("read writer=%s attempt=%d try=%d outcome=client_error err=%q", w.name, attempt, try, err.Error())
+		w.out.linef("read writer=%s attempt=%d try=%d outcome=client_error err=%q", w.name, attempt, try, err.Error())
 		return "", 0, false
 	}
 	if status != http.StatusOK {
-		w.out.line("read writer=%s attempt=%d try=%d status=%d", w.name, attempt, try, status)
+		w.out.linef("read writer=%s attempt=%d try=%d status=%d", w.name, attempt, try, status)
 		return "", 0, false
 	}
 	doc, err := parseBody(body)
 	if err != nil {
-		w.out.line("read writer=%s attempt=%d try=%d status=200 etag=%s outcome=unparsable err=%q",
+		w.out.linef("read writer=%s attempt=%d try=%d status=200 etag=%s outcome=unparsable err=%q",
 			w.name, attempt, try, dash(etag), err.Error())
 		return "", 0, false
 	}
-	w.out.line("read writer=%s attempt=%d try=%d status=200 etag=%s counter=%d body=%s",
+	w.out.linef("read writer=%s attempt=%d try=%d status=200 etag=%s counter=%d body=%s",
 		w.name, attempt, try, dash(etag), doc.counter, doc.id)
 	return etag, doc.counter, true
 }
@@ -182,11 +182,11 @@ func (w *writer) attempt(ctx context.Context, n int) (string, int) {
 		status, got, _, err := do(ctx, w.client, w.t, http.MethodPut, w.endpoint, body,
 			map[string]string{"If-Match": `"` + etag + `"`})
 		if err != nil {
-			w.out.line("put writer=%s attempt=%d try=%d outcome=client_error if_match=%s counter=%d body=%s err=%q",
+			w.out.linef("put writer=%s attempt=%d try=%d outcome=client_error if_match=%s counter=%d body=%s err=%q",
 				w.name, n, try, etag, counter+1, id, err.Error())
 			return "error", try + 1
 		}
-		w.out.line("put writer=%s attempt=%d try=%d status=%d if_match=%s counter=%d body=%s etag=%s",
+		w.out.linef("put writer=%s attempt=%d try=%d status=%d if_match=%s counter=%d body=%s etag=%s",
 			w.name, n, try, status, etag, counter+1, id, dash(got))
 		switch {
 		case status == http.StatusOK:
@@ -242,10 +242,10 @@ func main() {
 	status, etag, _, err := do(ctx, newClient(), t, http.MethodPut, hosts[0],
 		makeBody(0, seedID, "-", *size), map[string]string{"If-None-Match": "*"})
 	if err != nil {
-		o.line("seed outcome=client_error err=%q", err.Error())
+		o.linef("seed outcome=client_error err=%q", err.Error())
 		os.Exit(1)
 	}
-	o.line("seed status=%d etag=%s counter=0 body=%s", status, dash(etag), seedID)
+	o.linef("seed status=%d etag=%s counter=0 body=%s", status, dash(etag), seedID)
 	if status != http.StatusOK {
 		os.Exit(1)
 	}
@@ -271,7 +271,7 @@ func main() {
 			for n := 1; n <= *attempts; n++ {
 				result, tries := w.attempt(ctx, n)
 				results[i][result]++
-				o.line("attempt writer=%s attempt=%d result=%s tries=%d", w.name, n, result, tries)
+				o.linef("attempt writer=%s attempt=%d result=%s tries=%d", w.name, n, result, tries)
 			}
 		})
 	}
@@ -285,6 +285,6 @@ func main() {
 			total[k] += v
 		}
 	}
-	o.line("summary writers=%d attempts=%d ok=%d precondition=%d conflict=%d error=%d",
+	o.linef("summary writers=%d attempts=%d ok=%d precondition=%d conflict=%d error=%d",
 		*writers, *writers**attempts, total["ok"], total["precondition"], total["conflict"], total["error"])
 }
