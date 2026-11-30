@@ -208,7 +208,7 @@ func (r Repair) IsEnabled() bool { return r.Enabled == nil || *r.Enabled }
 
 // Reaper tunes the background sweep that reclaims the shards a failed delete
 // leaves and settles the write intents a conditional PutObject leaves. It is
-// on by default: without it neither is ever reclaimed.
+// on by default; when it is off, conditional PutObject answers 501.
 type Reaper struct {
 	Enabled *bool `toml:"enabled"`
 
@@ -224,8 +224,8 @@ type Reaper struct {
 	IntentMaxAgeSeconds int `toml:"intent_max_age_seconds"`
 }
 
-// IsEnabled reports whether the sweep should run. Absent means on; a host with
-// no local blob node still runs none, because there is nothing for it to own.
+// IsEnabled reports whether the sweep should run. Absent means on. Every gate
+// settles intents; only a gate with a local blob node reclaims tombstones.
 func (r Reaper) IsEnabled() bool { return r.Enabled == nil || *r.Enabled }
 
 // Compaction tunes the shard store's background compactor. A zero interval

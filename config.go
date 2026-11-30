@@ -228,9 +228,9 @@ func gateConfig(
 			Interval: time.Duration(c.Repair.IntervalSeconds) * time.Second,
 		},
 
-		// Reaper has no ownership scoping: every gate that runs repair also
-		// runs it, and a tombstone racing two gates costs redundant RPCs and
-		// nothing else.
+		// Reaper has no ownership scoping: every gate settles intents, every
+		// gate with a local blob node reclaims tombstones, and a row racing two
+		// gates costs redundant RPCs and nothing else.
 		Reaper: gate.ReaperConfig{
 			Enabled:  c.Reaper.IsEnabled(),
 			Workers:  c.Reaper.Workers,

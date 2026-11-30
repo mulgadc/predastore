@@ -79,9 +79,9 @@ type RepairConfig struct {
 	Interval time.Duration
 }
 
-// ReaperConfig tunes the background sweep that reclaims the shards a delete
-// leaves tombstoned. It is on by default: a delete no longer removes its
-// shards inline, so without this sweep they are never reclaimed at all.
+// ReaperConfig tunes the sweep that settles conditional write intents on every
+// gate and reclaims tombstoned shards on a gate with a local blob node. With
+// it disabled, conditional PutObject answers 501.
 type ReaperConfig struct {
 	Enabled bool
 
@@ -194,5 +194,6 @@ func (s3 *Config) handlerConfig() handlers.Config {
 		HintedHandoff:    s3.RS.HintedHandoff,
 		StreamRangeReads: s3.RS.StreamRangeReads,
 		Buckets:          s3.Buckets,
+		NoIntentPass:     !s3.Reaper.Enabled,
 	}
 }

@@ -37,6 +37,11 @@ func PutObject(mc MetaClient, bc BlobClient, ring *placement.Ring, cache *Bucket
 				"This conditional write is not implemented")
 			return
 		}
+		if conditional && cfg.NoIntentPass {
+			WriteS3Error(w, r, http.StatusNotImplemented, "NotImplemented",
+				"Conditional writes need the reaper, which is disabled")
+			return
+		}
 
 		// PUT /{bucket}/{key}?acl — answering 200 here would discard the ACL the
 		// caller sent rather than say object ACLs are not supported.

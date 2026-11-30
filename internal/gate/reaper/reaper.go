@@ -35,12 +35,12 @@
 // any other row: the shard deletes name epoch zero, which matches only the
 // pre-epoch generation, so a recreate at a positive epoch is untouched.
 //
-// There is no election. Every gate that runs repair also runs this sweep, and
+// There is no election. Every gate with a local blob node runs this sweep, and
 // two gates racing the same tombstone issue the same idempotent shard deletes
 // and the same idempotent tombstone removal — redundant RPCs, nothing else.
 //
 // Each pass also settles the write intents a conditional write left behind:
-// see intent.go.
+// see intent.go. A gate with no local blob node runs only that intent pass.
 package reaper
 
 import (
@@ -107,6 +107,10 @@ type Config struct {
 
 	// Now is the clock intent ages are measured by. Nil is time.Now.
 	Now func() time.Time
+
+	// IntentsOnly skips the tombstone pass, for a gate on a host with no blob
+	// node: such a gate settles intents but reclaims no tombstone.
+	IntentsOnly bool
 }
 
 // DefaultWorkers is the reclaim concurrency. Half the host, capped, the same
@@ -233,7 +237,10 @@ func (s *Service) Run(ctx context.Context) error {
 // reclaim is idempotent, both the shard deletes and the tombstone removal, so
 // repeating a page costs redundant RPCs and nothing else.
 func (s *Service) Pass(ctx context.Context) error {
-	tombErr := s.reapTombstones(ctx)
+	var tombErr error
+	if !s.cfg.IntentsOnly {
+		tombErr = s.reapTombstones(ctx)
+	}
 	intentErr := s.reapIntents(ctx)
 	s.passes.Add(1)
 

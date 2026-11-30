@@ -612,6 +612,7 @@ If any node reported nearfull pressure, the response also carries `X-Predastore-
 A `PutObject` with `If-Match` or `If-None-Match` goes to `conditionalWrite` (`internal/gate/handlers/conditional_write.go`) after the handler's own validation.
 The gate evaluates `If-Match` with an ETag list, `*` included, and `If-None-Match: *`.
 It answers `501 NotImplemented` before it reads the body when `If-None-Match` has a value other than `*`, when `If-Match` is empty, and when one request has both headers.
+It also answers `501` before it reads the body when `[reaper] enabled = false`, because no gate then settles the write intent that the write needs.
 
 The unconditional order above publishes the shards before the record, so a write that a condition refuses would already have replaced the live generation.
 A conditional write uses a different order:
@@ -693,7 +694,9 @@ An unreachable node or a writer that is still open keeps the row for the reaper.
 
 ### The intent pass
 
-The reaper runs an intent pass after its tombstone pass, on every gate that has a local blob node.
+The reaper runs an intent pass on every gate, a gate on a host without a blob node included.
+On a gate with a local blob node, the intent pass runs after the tombstone pass.
+The intent pass reaches the blob nodes over RPC, so it does not need a local blob node.
 It pages the `intents` table with `ScanFrom` and measures each row against one clock reading that it takes at the start of the pass.
 
 | State | Action |
@@ -739,7 +742,7 @@ The record names the nodes and the epoch.
 The prefix does not start with `deleted:`, so a reaper from before this prefix never reads the record.
 An object written before epochs has `WriteEpoch` zero, and its shards are deleted at epoch zero, which matches only rows from before epochs.
 
-The tombstone reaper sweeps the `deleted-epoch:` records and the `deleted:` records.
+The tombstone reaper runs on every gate that has a local blob node and sweeps the `deleted-epoch:` records and the `deleted:` records.
 The release before the `deleted-epoch:` prefix writes a `deleted:` record only after a failed shard fan-out, so a `deleted:` record still owes its shards.
 For each record, the reaper reads the live placement at the record's hash with `LeaderGet`.
 When the leader cannot answer, the reaper keeps the record for a later pass, because a lagging follower can name an older epoch.
@@ -901,7 +904,8 @@ parity = 1
 # stream_range_reads = false    # off; true reads both pieces of a short ranged GET across a block at once
 
 # [repair]                      # restore shards held at a stale generation; see §9
-# enabled          = true       # on wherever the host runs a blob node
+# enabled          = true       # intents on every gate, tombstones where a blob node runs;
+                                # off makes conditional PutObject answer 501
 # workers          = 0          # concurrent rebuilds; zero derives one from the CPU count, capped at 8
 # page_size        = 0          # placement records per scan request; zero defaults to 512
 # interval_seconds = 0          # gap between passes; zero defaults to 300

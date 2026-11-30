@@ -42,6 +42,11 @@ type Config struct {
 	// one per gate process, built in server.New: a second minter for the same
 	// node would issue the same values.
 	Epochs *EpochMinter
+
+	// NoIntentPass is set on a gate that runs no reaper. A conditional
+	// PutObject there answers 501, so it never leaves an intent that nothing
+	// settles.
+	NoIntentPass bool
 }
 
 // TotalShards is the number of nodes an object is spread across.

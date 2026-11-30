@@ -116,8 +116,15 @@ func (fakeBlob) Release(context.Context, config.NodeID, blob.ReleaseRequest) err
 
 // newTestGate builds a gate through the production constructor, filling in
 // what New requires and a test rarely cares about: a loadable TLS pair and the
-// two cluster clients. Whatever cfg already sets is left alone.
+// two cluster clients. The reaper is on, as the product default is.
 func newTestGate(t *testing.T, cfg Config) *Server {
+	t.Helper()
+	cfg.Reaper.Enabled = true
+	return newTestGateAsSet(t, cfg)
+}
+
+// newTestGateAsSet is newTestGate with the reaper setting left as cfg has it.
+func newTestGateAsSet(t *testing.T, cfg Config) *Server {
 	t.Helper()
 	if cfg.TLSCert == "" {
 		cfg.TLSCert, cfg.TLSKey, _ = testcerts.Generate(t)

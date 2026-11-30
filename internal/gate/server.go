@@ -58,8 +58,7 @@ type Server struct {
 	// nodes to repair for.
 	repairer *repair.Service
 
-	// reaper is nil unless the reaper sweep is enabled and this gate has local
-	// blob nodes to run it for.
+	// reaper is nil unless the reaper sweep is enabled.
 	reaper *reaper.Service
 }
 
@@ -197,13 +196,11 @@ func newRepairer(cfg Config, ring *placement.Ring) (*repair.Service, error) {
 	return svc, nil
 }
 
-// newReaper builds the background tombstone sweep, or returns nil when there
-// is nothing for it to do. Like repair, a gate with no colocated blob nodes is
-// not a failure to configure: there is no election, so every gate that could
-// run the sweep does, and a gate-only host legitimately has no shards to
-// reclaim from.
+// newReaper builds the background sweep, or returns nil when it is disabled.
+// Every gate settles intents, because conditional writes leave them on any
+// gate; only a gate with a local blob node also reclaims tombstones.
 func newReaper(cfg Config) (*reaper.Service, error) {
-	if !cfg.Reaper.Enabled || len(cfg.LocalBlobNodeIDs) == 0 {
+	if !cfg.Reaper.Enabled {
 		return nil, nil
 	}
 
@@ -215,6 +212,7 @@ func newReaper(cfg Config) (*reaper.Service, error) {
 		Interval: cfg.Reaper.Interval,
 
 		IntentMaxAge: cfg.Reaper.IntentMaxAge,
+		IntentsOnly:  len(cfg.LocalBlobNodeIDs) == 0,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to build the reaper sweep: %w", err)
