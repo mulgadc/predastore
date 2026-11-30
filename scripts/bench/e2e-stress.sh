@@ -2260,6 +2260,226 @@ cs_fence_evidence() {
         "leader round: ${found:-no write} through a surviving gate logged an unknown outcome and its settlement (inconclusive when none)"
 }
 
+# --- Phase: held abort ---
+# cs_keys_off_host prints count keys under prefix whose placement puts no owner
+# shard on host.
+cs_keys_off_host() {
+    local prefix="$1" host="$2" count="$3" i=0 found=0 key
+    while [ "$found" -lt "$count" ] && [ "$i" -lt 256 ]; do
+        i=$(( i + 1 ))
+        key="$(printf '%s-%03d.bin' "$prefix" "$i")"
+        if "$SHARD_PROBE" -config "$CS_CONFIG" -bucket "$CS_PLAIN" -key "$key" \
+            | awk -v h="host=$host" '$2 != "role=handoff" { n++; if ($4 == h) f = 1 } END { exit !(n > 0 && !f) }'; then
+            echo "$key"
+            found=$(( found + 1 ))
+        fi
+    done
+}
+
+# cs_held_pending prints the epoch of each pending intent of the given keys
+# in a listing.
+cs_held_pending() {
+    grep '^intent state=pending ' <<< "$1" | grep -F -f <(sed 's/^/ key=/; s/$/ /' <<< "$2") \
+        | grep -oE ' epoch=[0-9a-f]{16}' | cut -d= -f2 | sort || true
+}
+
+# The lines a gate logs on its way to settling a conditional write itself.
+CS_WRITER_SETTLES='["Conditional write refused by meta",
+ "Conditional write: shard distribution failed",
+ "Conditional write outcome unknown; fencing its intent",
+ "Conditional write outcome decided by its fence",
+ "Conditional write left undecided for the reaper",
+ "Conditional write commit unanswered; the intent stays for the reaper",
+ "Conditional write abort unconfirmed; the intent stays for the reaper",
+ "Displaced generation release failed; the intent stays for the reaper",
+ "Settled intent not deleted; the reaper will",
+ "A newer write overtook this one"]'
+
+# cs_held_abort leaves held shards behind intents that only the reaper can
+# settle. The leader's host holds no shard of these keys and is frozen once
+# their intents are written; the writing gate's host is killed after both
+# bodies are sent, while a read from the leader alone still shows them pending.
+cs_held_abort() {
+    local leader gate_host gate dir="$CS_DIR/held" writes="$CS_DIR/held-writes.txt"
+    local kind key seed_etag pids=() p n deadline listing round_keys leader_pid
+    local others=() replicas new_leader="" sent last_sent node dump epoch held_seen=0 status etag
+    local settled_aborted=0 log_lines gate_log settles answered=0 epochs confirmed
+
+    leader="$(cs_role_host leader)" || fail "conditional: no meta leader for the held abort phase"
+    gate_host="$(parse_hosts "$CS_CONFIG" | awk -v h="$leader" '$1 != h && $3 != "" { print $1; exit }')"
+    gate="$(gate_of "$CS_CONFIG" "$gate_host")"
+    gate_log="$PREDA_DIR/$CS_CLUSTER/logs/host-$gate_host.log"
+    leader_pid="$(cat "$PREDA_DIR/$CS_CLUSTER/pids/host-$leader.pid")"
+    mapfile -t others < <(meta_nodes "$CS_CONFIG" | awk -v h="$leader" '$1 != h { print $2 }')
+    replicas="$(IFS=,; echo "${others[*]}")"
+    log "conditional: held abort phase freezes leader host $leader and kills host $gate_host, gate $gate"
+    mkdir -p "$dir" "$CS_OUT/stores"
+    : > "$writes"
+    while read -r key; do echo "create $key" >> "$writes"; done < <(cs_keys_off_host held-create "$leader" 1)
+    while read -r key; do echo "overwrite $key" >> "$writes"; done < <(cs_keys_off_host held-over "$leader" 1)
+    [ "$(grep -c . "$writes")" -eq 2 ] || fail "conditional: too few keys place no shard on host $leader"
+    round_keys="$(awk '{ print $2 }' "$writes")"
+
+    while read -r kind key <&3; do
+        [ "$kind" = overwrite ] || continue
+        openssl rand -out "$dir/seed-$key" 131072
+        cs_race "$dir/seed-$key.race" "$CS_PLAIN" "$key" "$gate" "$dir/seed-$key" 0 'If-None-Match: *'
+        read -r status etag _ <<< "$(cs_answer "$dir/seed-$key.race")"
+        cs_check "$([ "$status" = 200 ] && [ "$etag" = "$(cs_etag_of "$dir/seed-$key")" ] && echo true || echo false)" \
+            "held abort phase: seed of $key answered ${status:-nothing} before the fault, want 200"
+        echo "$key" > "$CS_DIR/held-seed.txt"
+    done 3< "$writes"
+
+    log_lines="$(wc -l < "$gate_log")"
+    while read -r kind key <&3; do
+        openssl rand -out "$dir/$key" 262144
+        if [ "$kind" = create ]; then
+            cs_race "$dir/$key.race" "$CS_PLAIN" "$key" "$gate" "$dir/$key" "$CS_PACE" 'If-None-Match: *' &
+        else
+            seed_etag="$(cs_etag_of "$dir/seed-$key")"
+            cs_race "$dir/$key.race" "$CS_PLAIN" "$key" "$gate" "$dir/$key" "$CS_PACE" "If-Match: \"$seed_etag\"" &
+        fi
+        pids+=("$!")
+    done 3< "$writes"
+
+    # Every intent is written before its body moves, so the freeze waits for
+    # both and still lands while the bodies are sending.
+    n=0
+    listing=""
+    deadline=$(( $(date +%s) + CS_PACE ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        listing="$(cs_listing || true)"
+        n="$(cs_held_pending "$listing" "$round_keys" | grep -c . || true)"
+        [ "$n" -ge 2 ] && break
+        sleep 0.2
+    done
+    printf '%s\n' "$listing" > "$CS_OUT/intents-held-before-freeze.txt"
+    [ "$n" -ge 2 ] || fail "conditional: held abort phase saw $n of 2 pending intents before the bodies ended"
+    epochs="$(cs_held_pending "$listing" "$round_keys")"
+    kill -STOP "$leader_pid"
+    log "conditional: leader host $leader frozen with 2 pending intents"
+
+    # A new leader at a higher term means the frozen one cannot commit a
+    # publication it holds once it thaws.
+    deadline=$(( $(date +%s) + 30 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        new_leader="$("$META_PROBE" -config "$CS_CONFIG" -ca "$CA_FILE" "${others[@]}" 2>/dev/null \
+            | awk '/is_leader=true/ { sub(/^node=/, "", $1); print $1; exit }' || true)"
+        [ -n "$new_leader" ] && break
+        sleep 0.5
+    done
+    [ -n "$new_leader" ] || fail "conditional: no replica took over from frozen host $leader"
+    log "conditional: meta node $new_leader leads while host $leader is frozen"
+
+    deadline=$(( $(date +%s) + CS_PACE + 10 ))
+    sent=0
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        sent="$(cat "$dir"/held-*.bin.race 2>/dev/null | grep -c '^sent ' || true)"
+        [ "$sent" -ge 2 ] && break
+        sleep 0.2
+    done
+    [ "$sent" -ge 2 ] || fail "conditional: held abort phase sent $sent of 2 bodies"
+    last_sent="$(cat "$dir"/held-*.bin.race | awk '/^sent / { sub(/^sent_ms=/, "", $3); if ($3 > m) m = $3 } END { print m }')"
+    while [ "$(date +%s%3N)" -lt $(( last_sent + 2000 )) ]; do sleep 0.1; done
+
+    # Pending at the leader at the crash means no gate or reaper has settled
+    # either write yet.
+    listing="$("$TOMB_PROBE" -config "$CS_CONFIG" -ca "$CA_FILE" -timeout 5s -leader -replicas "$replicas" \
+        2>>"$CS_DIR/probe-errors.txt" || true)"
+    printf '%s\n' "$listing" > "$CS_OUT/intents-held-at-crash.txt"
+    confirmed="$(cs_held_pending "$listing" "$round_keys")"
+    NODE_MODE=conditional
+    kill_host "$CS_CLUSTER" "$gate_host"
+    for p in "${pids[@]}"; do wait "$p" || true; done
+    cs_check "$([ -n "$confirmed" ] && [ "$confirmed" = "$epochs" ] && echo true || echo false)" \
+        "held abort phase: the leader confirms $(grep -c . <<< "$confirmed" || true) of 2 intents pending at the crash"
+    echo "$epochs" > "$CS_DIR/held-epochs.txt"
+
+    while read -r kind key <&3; do
+        read -r status _ <<< "$(cs_answer "$dir/$key.race")"
+        [ "$status" = none ] || answered=$(( answered + 1 ))
+    done 3< "$writes"
+    settles="$(tail -n +"$(( log_lines + 1 ))" "$gate_log" \
+        | jq -Rr --argjson m "$CS_WRITER_SETTLES" 'fromjson? | select(.msg as $x | $m | index($x)) | .msg' | grep -c . || true)"
+    cs_check "$([ "$answered" -eq 0 ] && [ "$settles" -eq 0 ] && echo true || echo false)" \
+        "held abort phase: the writing gate answered $answered write(s) and logged $settles settling line(s) before the kill, want 0 and 0"
+
+    # The killed host owns a shard of each write, so a copy of its store shows
+    # whether each one left a held shard before any reaper could run.
+    node="$(cs_blob_nodes "$CS_CONFIG" | awk -v h="$gate_host" '$1 == h { print $2 }')"
+    dump="$CS_OUT/stores/held-blob-node-$node.dump"
+    rm -rf "$dir/db-copy"
+    cp -a "$PREDA_DIR/$CS_CLUSTER/host-$gate_host/node-$node/db" "$dir/db-copy"
+    "$BADGER_PROBE" -mode blob -replay "$dir/db-copy" > "$dump" 2>>"$CS_DIR/probe-errors.txt" \
+        || fail "conditional: a copy of the blob store of node $node could not be dumped"
+    rm -rf "$dir/db-copy"
+    for epoch in $epochs; do
+        if grep -qE "^prep .* epoch=$epoch .*held$" "$dump"; then held_seen=$(( held_seen + 1 )); fi
+    done
+    cs_check "$([ "$held_seen" -eq 2 ] && echo true || echo false)" \
+        "held abort phase: blob node $node holds a held shard for $held_seen of 2 pending intents before the reaper ran"
+
+    kill -CONT "$leader_pid"
+    log "conditional: leader host $leader thawed"
+    start_host "$CS_CLUSTER" "$gate_host"
+    cs_wait_ready "after the held abort phase"
+    cs_settle "the held abort phase"
+
+    for epoch in $epochs; do
+        if cat "$PREDA_DIR/$CS_CLUSTER"/logs/host-*.log | jq -Rr --arg e "$epoch" \
+            'fromjson? | select(.msg == "Reaper settled intent" and .epoch == $e and .state == "aborted") | .msg' | grep -q .; then
+            settled_aborted=$(( settled_aborted + 1 ))
+        fi
+    done
+    cs_check "$([ "$settled_aborted" -eq 2 ] && echo true || echo false)" \
+        "held abort phase: the reaper settled $settled_aborted of 2 intents as aborted"
+
+    while read -r kind key <&3; do
+        read -r status _ <<< "$(cs_answer "$dir/$key.race")"
+        cp "$dir/$key.race" "$CS_OUT/held-$key.race"
+        log "conditional: held abort phase $kind $key answered ${status:-nothing}"
+        case "$kind" in
+            create) cs_expect absent "$CS_PLAIN" "$key" - - - - ;;
+            overwrite) cs_expect exact "$CS_PLAIN" "$key" "$dir/seed-$key" "$(cs_etag_of "$dir/seed-$key")" - - ;;
+        esac
+    done 3< "$writes"
+}
+
+# cs_held_store_check reads the stopped-store dumps for the held abort phase.
+# A read can return the seed with one shard lost, so each owner position must
+# still hold the seed generation, and no shard row may keep an aborted epoch.
+cs_held_store_check() {
+    local key hash epoch seed_epoch="" got dump shard node index found positions=0 rows=0 ok=true
+    key="$(cat "$CS_DIR/held-seed.txt")"
+    hash="$(printf '%s' "$CS_PLAIN/$key" | sha256sum | awk '{ print $1 }')"
+    for dump in "$CS_OUT"/stores/meta-node-*.dump; do
+        got="$(cs_record_epoch "$hash" "$dump")"
+        [ -n "$seed_epoch" ] || seed_epoch="$got"
+        [ "$got" = "$seed_epoch" ] || ok=false
+    done
+    [ -n "$seed_epoch" ] || ok=false
+    found=0
+    while read -r shard _ node _; do
+        positions=$(( positions + 1 ))
+        index="${shard#shard=}"
+        node="${node#node=}"
+        if grep -qE "^shard +key=${hash:0:16}\.\. index=$index +epoch=$seed_epoch " "$CS_OUT/stores/blob-node-$node.dump"; then
+            found=$(( found + 1 ))
+        else
+            ok=false
+        fi
+    done < <("$SHARD_PROBE" -config "$CS_CONFIG" -bucket "$CS_PLAIN" -key "$key" | awk '$2 != "role=handoff"')
+    cs_check "$([ "$ok" = true ] && [ "$positions" -gt 0 ] && [ "$found" -eq "$positions" ] && echo true || echo false)" \
+        "held abort phase: the seed of $key keeps epoch ${seed_epoch:-none} on $found of $positions owner positions"
+
+    while read -r epoch; do
+        [ -n "$epoch" ] || continue
+        rows=$(( rows + $(cat "$CS_OUT"/stores/blob-node-*.dump | grep -cE "^(shard|retain|prep|defer) .* epoch=$epoch " || true) ))
+    done < "$CS_DIR/held-epochs.txt"
+    cs_check "$([ "$rows" -eq 0 ] && echo true || echo false)" \
+        "held abort phase: $rows shard row(s) remain at an aborted epoch, want 0"
+}
+
 # --- Phase: store check ---
 cs_blob_nodes() {
     awk '
@@ -2411,12 +2631,14 @@ run_conditional() {
 
     cs_crash_round follower
     cs_crash_round leader
+    cs_held_abort
 
     cs_save_logs running
     log "conditional: stopping every node for the store check"
     cs_stop_hosts
     candidates="$CS_DIR/waive.txt"
     cs_store_check "$candidates"
+    cs_held_store_check
     if [ -s "$candidates" ]; then
         cs_waive "$(cat "$candidates")"
     fi
