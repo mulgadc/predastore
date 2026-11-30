@@ -15,7 +15,8 @@
 //
 // -header adds a request header to every writer, such as "If-None-Match: *",
 // and may be repeated. -pace spreads each body evenly over that duration, so
-// a fault can land while the writes are still sending.
+// a fault can land while the writes are still sending. A paced writer prints a
+// "sent" line as soon as its last byte is handed to the request.
 //
 // It prints one key=value line per writer naming the body it sent, the status
 // and unquoted ETag it got, and when its request started and ended in Unix
@@ -81,13 +82,16 @@ type pacedReader struct {
 	chunk    int
 	interval time.Duration
 	next     time.Time
+	// sent runs once, when the last byte is handed out.
+	sent func()
 }
 
-func newPacedReader(body []byte, pace time.Duration) *pacedReader {
+func newPacedReader(body []byte, pace time.Duration, sent func()) *pacedReader {
 	return &pacedReader{
 		body:     body,
 		chunk:    max(1, (len(body)+pacedChunks-1)/pacedChunks),
 		interval: pace / pacedChunks,
+		sent:     sent,
 	}
 }
 
@@ -104,6 +108,10 @@ func (r *pacedReader) Read(p []byte) (int, error) {
 	n := copy(p[:min(len(p), r.chunk)], r.body)
 	r.body = r.body[n:]
 	r.next = r.next.Add(r.interval)
+	if len(r.body) == 0 && r.sent != nil {
+		r.sent()
+		r.sent = nil
+	}
 	return n, nil
 }
 
@@ -165,7 +173,10 @@ func main() {
 		url := fmt.Sprintf("%s/%s/%s", w.endpoint, *bucket, *key)
 		var body io.Reader = bytes.NewReader(w.body)
 		if *pace > 0 {
-			body = newPacedReader(w.body, *pace)
+			name := w.name
+			body = newPacedReader(w.body, *pace, func() {
+				fmt.Printf("sent writer=%s sent_ms=%d\n", name, time.Now().UnixMilli())
+			})
 		}
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodPut, url, body)
 		if err != nil {

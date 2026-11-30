@@ -12,6 +12,10 @@
 //	intent state=pending bucket=b key=k epoch=0000000000000009
 //	intents=1
 //
+// -leader reads every row from a leader that has applied everything committed,
+// and -replicas limits the replicas asked, so a caller can leave out a frozen
+// host rather than wait on it.
+//
 // The exit status is 1 when the scan could not be answered or a row does not
 // decode, so "no rows" and "could not read every row" are never the same output.
 package main
@@ -24,6 +28,9 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mulgadc/predastore"
@@ -41,6 +48,34 @@ type scanner interface {
 }
 
 var _ scanner = (*meta.Client)(nil)
+
+// leaderScanner answers each page from a leader that has applied everything
+// committed, where a plain scan may be answered by any replica.
+type leaderScanner struct{ c *meta.Client }
+
+func (l leaderScanner) ScanFrom(ctx context.Context, prefix, after string, limit int) ([]meta.Item, error) {
+	return l.c.LeaderScanFrom(ctx, prefix, after, limit)
+}
+
+var _ scanner = leaderScanner{}
+
+// parseReplicas reads a comma-separated list of meta node ids, each of which
+// the profile must declare.
+func parseReplicas(list string, declared []config.NodeID) ([]config.NodeID, error) {
+	var ids []config.NodeID
+	for field := range strings.SplitSeq(list, ",") {
+		n, err := strconv.ParseUint(strings.TrimSpace(field), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("replica %q: %w", field, err)
+		}
+		id := config.NodeID(n)
+		if !slices.Contains(declared, id) {
+			return nil, fmt.Errorf("replica %d is not a meta node of the profile", id)
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
 
 // tombstone is one decoded row, under the prefix it was found at.
 type tombstone struct {
@@ -136,10 +171,16 @@ func metaReplicas(cfg *predastore.Config) []config.NodeID {
 	return ids
 }
 
-func run(ctx context.Context, cfg *predastore.Config, roots *x509.CertPool) error {
+func run(ctx context.Context, cfg *predastore.Config, roots *x509.CertPool, leader bool, only string) error {
 	replicas := metaReplicas(cfg)
 	if len(replicas) == 0 {
 		return fmt.Errorf("config has no meta node")
+	}
+	if only != "" {
+		var err error
+		if replicas, err = parseReplicas(only, replicas); err != nil {
+			return err
+		}
 	}
 
 	quic, err := transport.NewQUICDialTransport("", 0, transport.WithRootCAs(roots))
@@ -160,7 +201,12 @@ func run(ctx context.Context, cfg *predastore.Config, roots *x509.CertPool) erro
 		return fmt.Errorf("create meta client: %w", err)
 	}
 
-	rows, err := listTombstones(ctx, cli, 256)
+	var s scanner = cli
+	if leader {
+		s = leaderScanner{c: cli}
+	}
+
+	rows, err := listTombstones(ctx, s, 256)
 	if err != nil {
 		return err
 	}
@@ -169,7 +215,7 @@ func run(ctx context.Context, cfg *predastore.Config, roots *x509.CertPool) erro
 	}
 	fmt.Printf("rows=%d\n", len(rows))
 
-	intents, err := listIntents(ctx, cli, 256)
+	intents, err := listIntents(ctx, s, 256)
 	if err != nil {
 		return err
 	}
@@ -185,6 +231,8 @@ func main() {
 	configPath := flag.String("config", "", "cluster config file")
 	caPath := flag.String("ca", "", "PEM holding the cluster's trust anchor")
 	timeout := flag.Duration("timeout", 20*time.Second, "deadline for the whole listing")
+	leader := flag.Bool("leader", false, "read every row from a leader that has applied everything committed")
+	only := flag.String("replicas", "", "comma-separated meta node ids to ask (default every meta node)")
 	flag.Parse()
 
 	if *configPath == "" || *caPath == "" {
@@ -210,7 +258,7 @@ func main() {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
-	err = run(ctx, cfg, roots)
+	err = run(ctx, cfg, roots, *leader, *only)
 	cancel()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)

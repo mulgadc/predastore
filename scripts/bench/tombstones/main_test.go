@@ -169,3 +169,18 @@ func TestListIntentsFailsWhenTheScanFails(t *testing.T) {
 	_, err := listIntents(context.Background(), f, 16)
 	require.Error(t, err)
 }
+
+// A replica list may name only meta nodes of the profile, so a typo cannot
+// leave the listing asking nobody or a blob node.
+func TestParseReplicasKeepsOnlyDeclaredMetaNodes(t *testing.T) {
+	declared := []config.NodeID{2, 5, 8, 11}
+
+	ids, err := parseReplicas("5, 11", declared)
+	require.NoError(t, err)
+	assert.Equal(t, []config.NodeID{5, 11}, ids)
+
+	_, err = parseReplicas("5,6", declared)
+	require.Error(t, err)
+	_, err = parseReplicas("5,x", declared)
+	require.Error(t, err)
+}

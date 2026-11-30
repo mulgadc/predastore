@@ -65,6 +65,9 @@ const (
 
 func main() {
 	mode := flag.String("mode", "meta", "meta or blob")
+	// A store killed mid-write must replay its log before it can be read,
+	// which writes to it, so this is for a copy only.
+	replay := flag.Bool("replay", false, "open read-write so an unclean store replays its log; use on a copy")
 	flag.Parse()
 	if flag.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: badgerdump -mode meta|blob <badger dir>")
@@ -72,7 +75,7 @@ func main() {
 	}
 
 	db, err := badger.Open(badger.DefaultOptions(flag.Arg(0)).
-		WithLoggingLevel(badger.ERROR).WithReadOnly(true))
+		WithLoggingLevel(badger.ERROR).WithReadOnly(!*replay))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "open %s: %v\n", flag.Arg(0), err)
 		os.Exit(1)
