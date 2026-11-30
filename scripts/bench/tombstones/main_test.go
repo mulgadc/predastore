@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mulgadc/predastore/internal/config"
 	"github.com/mulgadc/predastore/internal/gate/handlers"
 	"github.com/mulgadc/predastore/internal/gate/model"
 	"github.com/mulgadc/predastore/internal/meta"
@@ -118,4 +119,53 @@ func TestListTombstonesFailsWhenTheScanFails(t *testing.T) {
 	_, err := listTombstones(context.Background(), f, 16)
 	require.Error(t, err)
 	assert.Equal(t, 1, f.calls)
+}
+
+func encodeIntent(t *testing.T, in handlers.Intent) []byte {
+	t.Helper()
+	row, err := handlers.EncodeIntent(in)
+	require.NoError(t, err)
+	return row
+}
+
+// The conditional scenario waits for this listing to empty, so it must read
+// every intent across pages, and name the state and epoch of each one.
+func TestListIntentsReadsEveryRowAcrossPages(t *testing.T) {
+	f := &fakeMeta{rows: map[string][]byte{}}
+	states := []handlers.IntentState{handlers.IntentPending, handlers.IntentCommitted, handlers.IntentAborted}
+	for i, state := range states {
+		id := handlers.IntentID{Hash: model.ObjectHash("b", "k"), Epoch: uint64(i + 1)}
+		f.rows[id.Key()] = encodeIntent(t, handlers.Intent{State: state, Bucket: "b", Key: "k", Nodes: []config.NodeID{3, 6, 9}})
+	}
+	f.rows[handlers.TableKey(model.TableObjects, "placement")] = []byte("not an intent")
+
+	rows, err := listIntents(context.Background(), f, 2)
+	require.NoError(t, err)
+	got := make([]string, 0, len(rows))
+	for _, r := range rows {
+		got = append(got, r.String())
+	}
+	assert.Equal(t, []string{
+		"intent state=pending bucket=b key=k epoch=0000000000000001",
+		"intent state=committed bucket=b key=k epoch=0000000000000002",
+		"intent state=aborted bucket=b key=k epoch=0000000000000003",
+	}, got)
+}
+
+// An intent the probe cannot decode is still owed a settlement, so it fails
+// the listing rather than let the table read as empty.
+func TestListIntentsFailsOnAnUndecodableRow(t *testing.T) {
+	id := handlers.IntentID{Hash: model.ObjectHash("b", "k"), Epoch: 7}
+	f := &fakeMeta{rows: map[string][]byte{id.Key(): []byte("not json")}}
+
+	rows, err := listIntents(context.Background(), f, 16)
+	require.ErrorContains(t, err, "0000000000000007")
+	assert.Nil(t, rows)
+}
+
+func TestListIntentsFailsWhenTheScanFails(t *testing.T) {
+	f := &fakeMeta{err: errors.New("no replica answered")}
+
+	_, err := listIntents(context.Background(), f, 16)
+	require.Error(t, err)
 }

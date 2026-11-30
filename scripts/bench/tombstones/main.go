@@ -1,13 +1,16 @@
-// Command tombstones lists the delete tombstones a running cluster still
-// holds, for a shell harness that has to see the reaper reclaim one rather
-// than infer it from disk use. It reads both prefixes the reaper sweeps.
+// Command tombstones lists the delete tombstones and the write intents a
+// running cluster still holds, for a shell harness that has to see the reaper
+// settle one rather than infer it from disk use. It reads both tombstone
+// prefixes the reaper sweeps, and the intent table.
 //
 //	go run ./scripts/bench/tombstones -config c.toml -ca server.pem
 //
-// One line per row, then a count:
+// One line per row, then a count of each kind:
 //
 //	prefix=deleted: bucket=b key=k epoch=7
 //	rows=1
+//	intent state=pending bucket=b key=k epoch=0000000000000009
+//	intents=1
 //
 // The exit status is 1 when the scan could not be answered or a row does not
 // decode, so "no rows" and "could not read every row" are never the same output.
@@ -80,6 +83,45 @@ func listTombstones(ctx context.Context, s scanner, pageSize int) ([]tombstone, 
 	return out, nil
 }
 
+// intentRow is one decoded write intent and the epoch its key names.
+type intentRow struct {
+	Epoch  uint64
+	Intent handlers.Intent
+}
+
+func (r intentRow) String() string {
+	return fmt.Sprintf("intent state=%s bucket=%s key=%s epoch=%016x",
+		r.Intent.State, r.Intent.Bucket, r.Intent.Key, r.Epoch)
+}
+
+// listIntents pages through the intent table. A row that does not parse fails
+// the listing, so a caller never reads an unreadable row as an empty table.
+func listIntents(ctx context.Context, s scanner, pageSize int) ([]intentRow, error) {
+	var out []intentRow
+	cursor := ""
+	for {
+		items, err := s.ScanFrom(ctx, handlers.IntentPrefix, cursor, pageSize)
+		if err != nil {
+			return nil, fmt.Errorf("scan intents: %w", err)
+		}
+		for _, item := range items {
+			cursor = item.Key
+			id, ok := handlers.ParseIntentKey(item.Key)
+			if !ok {
+				return nil, fmt.Errorf("unparsable intent key=%x", item.Key)
+			}
+			in, err := handlers.DecodeIntent(item.Value)
+			if err != nil {
+				return nil, fmt.Errorf("undecodable intent epoch=%016x: %w", id.Epoch, err)
+			}
+			out = append(out, intentRow{Epoch: id.Epoch, Intent: in})
+		}
+		if len(items) < pageSize {
+			return out, nil
+		}
+	}
+}
+
 // metaReplicas is every meta node the profile declares.
 func metaReplicas(cfg *predastore.Config) []config.NodeID {
 	var ids []config.NodeID
@@ -126,6 +168,15 @@ func run(ctx context.Context, cfg *predastore.Config, roots *x509.CertPool) erro
 		fmt.Println(r)
 	}
 	fmt.Printf("rows=%d\n", len(rows))
+
+	intents, err := listIntents(ctx, cli, 256)
+	if err != nil {
+		return err
+	}
+	for _, r := range intents {
+		fmt.Println(r)
+	}
+	fmt.Printf("intents=%d\n", len(intents))
 
 	return nil
 }

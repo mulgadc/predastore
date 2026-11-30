@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/gob"
+	"math"
 	"strings"
 	"testing"
 
@@ -239,6 +240,46 @@ func TestFormatBlobDecodesGenerationRows(t *testing.T) {
 				if !strings.Contains(got, want) {
 					t.Errorf("formatBlob() = %q, want it to contain %q", got, want)
 				}
+			}
+		})
+	}
+}
+
+// The conditional scenario fails on a held prepared row or a deferred row on
+// an owner, so each must be told apart from a prepared or retained row that
+// only shares its stamp.
+func TestFormatBlobMarksHeldAndDeferredRows(t *testing.T) {
+	hash := model.ObjectHash("demo", "sample1.json")
+	held := append(indexValue(2, 64, 128, 100, 0xaa), make([]byte, 8)...)
+	binary.BigEndian.PutUint64(held[indexValueSize:], math.MaxInt64)
+	aged := append(indexValue(2, 64, 128, 100, 0xaa), make([]byte, 8)...)
+	binary.BigEndian.PutUint64(aged[indexValueSize:], 7)
+	object := append(append([]byte(nil), aged...), make([]byte, 1+18)...)
+	object[preparedValueSize] = 1
+
+	for _, c := range []struct {
+		name      string
+		k, v      []byte
+		prefix    string
+		held      bool
+		wantStamp string
+	}{
+		{"held prepared", generationKey(preparedPrefix, hash, 1, 0xaa), held, "prep", true, "stamp=9223372036854775807"},
+		{"unheld prepared", generationKey(preparedPrefix, hash, 1, 0xaa), aged, "prep", false, "stamp=7"},
+		{"retained", generationKey(retainedPrefix, hash, 1, 0xaa), held, "retain", false, "stamp=9223372036854775807"},
+		{"deferred", generationKey(deferredPrefix, hash, 2, 0xaa), held, "defer", false, "stamp=9223372036854775807"},
+		{"deferred object", generationKey(deferredPrefix, hash, 2, 0xaa), object, "defer", false, "stamp=7"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := formatBlob(c.k, c.v)
+			if !strings.HasPrefix(got, c.prefix) {
+				t.Errorf("formatBlob() = %q, want a %s row", got, c.prefix)
+			}
+			if !strings.Contains(got, c.wantStamp) || !strings.Contains(got, "epoch=00000000000000aa") {
+				t.Errorf("formatBlob() = %q, want %s and the epoch", got, c.wantStamp)
+			}
+			if strings.HasSuffix(got, " held") != c.held {
+				t.Errorf("formatBlob() = %q, held marker want %t", got, c.held)
 			}
 		})
 	}

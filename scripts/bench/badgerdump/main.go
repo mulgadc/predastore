@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 
 	"github.com/dgraph-io/badger/v4"
@@ -37,6 +38,11 @@ const (
 	preparedPrefix    = 'p'
 	retainedPrefix    = 'r'
 	releasedPrefix    = 'R'
+	deferredPrefix    = 'q'
+	// A deferred row may carry a kind byte and a multipart placement.
+	deferredValueSize = preparedValueSize + 1 + 18
+	// A held prepared row carries this stamp, which no sweep cutoff passes.
+	heldStamp = math.MaxInt64
 )
 
 // The meta store's delete tombstones, under the legacy and the scoped prefix.
@@ -200,8 +206,19 @@ func formatBlob(k, v []byte) string {
 			kind = "retain"
 		}
 		key, value := [generationKeySize]byte(k), [preparedValueSize]byte(v)
-		return fmt.Sprintf("%s stamp=%d", formatShardRow(kind, [shardKeySize]byte(key[1:1+shardKeySize]), v),
-			binary.BigEndian.Uint64(value[indexValueSize:]))
+		stamp := binary.BigEndian.Uint64(value[indexValueSize:])
+		row := fmt.Sprintf("%s stamp=%d", formatShardRow(kind, [shardKeySize]byte(key[1:1+shardKeySize]), v), stamp)
+		if k[0] == preparedPrefix && stamp == heldStamp {
+			row += " held"
+		}
+		return row
+	case len(k) == generationKeySize && k[0] == deferredPrefix &&
+		(len(v) == preparedValueSize || len(v) == deferredValueSize):
+		// A deferred row is a prepared shard a restart found, kept until the
+		// placement record decides it.
+		key := [generationKeySize]byte(k)
+		return fmt.Sprintf("%s stamp=%d", formatShardRow("defer ", [shardKeySize]byte(key[1:1+shardKeySize]), v),
+			binary.BigEndian.Uint64(v[indexValueSize:preparedValueSize]))
 	case len(k) == generationKeySize && len(v) == releasedValueSize && k[0] == releasedPrefix:
 		key, value := [generationKeySize]byte(k), [releasedValueSize]byte(v)
 		hash := hex.EncodeToString(key[1:33])
