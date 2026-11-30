@@ -358,23 +358,23 @@ func resolveUnknown(
 	epoch := fmt.Sprintf("%016x", id.Epoch)
 	switch {
 	case result == FenceCommitted:
-		slog.InfoContext(ctx, fenceDecidedMessage, "epoch", epoch, "result", result)
+		slog.InfoContext(ctx, fenceDecidedMessage, "epoch", epoch, "result", result.String())
 		finishCommitted(ctx, w, r, p, id, decided, written, place)
 		return
 	case result == FenceGone && placedRecord(ctx, p, record):
-		slog.InfoContext(ctx, fenceDecidedMessage, "epoch", epoch, "result", result)
+		slog.InfoContext(ctx, fenceDecidedMessage, "epoch", epoch, "result", result.String())
 		finishCommitted(ctx, w, r, p, id, committed, written, place)
 		return
 	}
 	telemetry.RecordObjectWrite(ctx, telemetry.WriteOutcomeFailed, telemetry.WriteReasonMeta)
 	switch result {
 	case FenceApplied, FenceAborted:
-		slog.InfoContext(ctx, fenceDecidedMessage, "epoch", epoch, "result", result)
+		slog.InfoContext(ctx, fenceDecidedMessage, "epoch", epoch, "result", result.String())
 		abandonIntent(ctx, p, id, intent)
 		HandleError(w, r, model.NewS3Error(model.ErrInternalError, "metadata outcome unknown; the write was aborted", 500))
 	default:
 		slog.ErrorContext(ctx, "Conditional write left undecided for the reaper",
-			"bucket", p.bucket, "key", p.key, "epoch", epoch, "result", result, "error", err)
+			"bucket", p.bucket, "key", p.key, "epoch", epoch, "result", result.String(), "error", err)
 		HandleError(w, r, model.NewS3Error(model.ErrInternalError, "metadata outcome unknown", 500))
 	}
 }
