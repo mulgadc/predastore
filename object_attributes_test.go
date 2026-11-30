@@ -32,8 +32,17 @@ const (
 
 // startAuthedHost runs one process with a gate, a meta replica and three blob
 // nodes, one service account and one bucket it owns, and returns the gate's
-// URL and a client that trusts its certificate.
+// URL and a client that trusts its certificate once /readyz answers.
 func startAuthedHost(t *testing.T) (string, *http.Client) {
+	t.Helper()
+	base, client, adminPort := launchAuthedHost(t)
+	awaitProbe(t, "http://127.0.0.1:"+strconv.Itoa(adminPort)+"/readyz", http.StatusOK)
+	return base, client
+}
+
+// launchAuthedHost starts the host of startAuthedHost and returns at once, with
+// the admin port, before the gate can answer.
+func launchAuthedHost(t *testing.T) (string, *http.Client, int) {
 	t.Helper()
 	certPath, keyPath, pool := testcerts.Generate(t)
 
@@ -82,9 +91,8 @@ func startAuthedHost(t *testing.T) (string, *http.Client) {
 		}
 	})
 
-	awaitProbe(t, "http://127.0.0.1:"+strconv.Itoa(adminPort)+"/readyz", http.StatusOK)
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
-	return "https://127.0.0.1:" + strconv.Itoa(gatePort), client
+	return "https://127.0.0.1:" + strconv.Itoa(gatePort), client, adminPort
 }
 
 // signedRequest builds a SigV4-signed request, which is what every S3 client

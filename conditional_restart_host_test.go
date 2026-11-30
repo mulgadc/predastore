@@ -85,7 +85,8 @@ func newRestartHost(t *testing.T) *restartHost {
 }
 
 // start runs the host until stop, and returns a signing client once the gate
-// answers.
+// answers. The gate binds only after the replica elects itself, so it does not
+// wait for /readyz, whose sampler runs every few seconds.
 func (h *restartHost) start() *s3Client {
 	h.t.Helper()
 	require.Nil(h.t, h.stop, "setup: the host is already running")
@@ -111,7 +112,6 @@ func (h *restartHost) start() *s3Client {
 	h.stop = stop
 
 	host := h.cfg.Hosts[0]
-	awaitProbe(h.t, "http://127.0.0.1:"+strconv.Itoa(host.AdminPort)+"/readyz", http.StatusOK)
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
 	base := "https://127.0.0.1:" + strconv.Itoa(host.Nodes[0].Port)
 	awaitGate(h.t, client, base+"/")
@@ -283,6 +283,7 @@ func createRestartBucket(t *testing.T, c *s3Client) {
 // aged reaper pass settles the intent and leaves the object readable.
 // Verifies: ADR-0003:S7, ADR-0003:S11.
 func TestS7_AConditionalCreateReadsBackAfterARestartThatReplaysTheLog(t *testing.T) {
+	t.Parallel()
 	h := newRestartHost(t)
 	c := h.start()
 	createRestartBucket(t, c)
@@ -307,6 +308,7 @@ func TestS7_AConditionalCreateReadsBackAfterARestartThatReplaysTheLog(t *testing
 // through the restore and the replay, and through an aged reaper pass.
 // Verifies: ADR-0003:S7, ADR-0003:S11.
 func TestS7_AConditionalCreateReadsBackAfterARestartThatRestoresASnapshot(t *testing.T) {
+	t.Parallel()
 	h := newRestartHost(t)
 	h.cfg.Meta = config.Meta{SnapshotIntervalSeconds: 1, SnapshotThreshold: 1}
 	c := h.start()

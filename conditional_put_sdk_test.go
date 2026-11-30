@@ -20,7 +20,10 @@ import (
 // retry, so each call is exactly one request and a 412 is never hidden.
 func sdkClient(t *testing.T) *s3.Client {
 	t.Helper()
-	base, httpClient := startAuthedHost(t)
+	base, httpClient, _ := launchAuthedHost(t)
+	// A dialed connection that never sent a request holds the gate's drain for
+	// seconds, so the client closes its idle connections before the host stops.
+	t.Cleanup(httpClient.CloseIdleConnections)
 	client := s3.New(s3.Options{
 		Region:       attrsRegion,
 		BaseEndpoint: aws.String(base),
@@ -32,8 +35,8 @@ func sdkClient(t *testing.T) *s3.Client {
 		Retryer: aws.NopRetryer{},
 	})
 
-	// The gate binds after /readyz answers, so the standard retryer's backoff
-	// covers the window before its listener exists.
+	// The gate binds once its replica elects itself, so the standard retryer's
+	// backoff covers the window before its listener exists.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, err := client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(attrsBucket)}, func(o *s3.Options) {
@@ -78,10 +81,24 @@ func put(ctx context.Context, client *s3.Client, key, body string, opt func(*s3.
 	return client.PutObject(ctx, in)
 }
 
+// Both cases share one host, on keys of their own, so the suite pays for one
+// start. The test overlaps the other parallel host tests of the package.
+func TestSDKConditionalPutObject(t *testing.T) {
+	t.Parallel()
+	client := sdkClient(t)
+	t.Run("IfNoneMatch", func(t *testing.T) {
+		t.Parallel()
+		sdkPutIfNoneMatch(t, client)
+	})
+	t.Run("IfMatch", func(t *testing.T) {
+		t.Parallel()
+		sdkPutIfMatch(t, client)
+	})
+}
+
 // If-None-Match: * through the SDK creates an absent key, and a second create
 // of the same key is a typed 412 that leaves the first body in place.
-func TestSDKPutObjectIfNoneMatch(t *testing.T) {
-	client := sdkClient(t)
+func sdkPutIfNoneMatch(t *testing.T, client *s3.Client) {
 	ctx := context.Background()
 	const key = "lock/create-only.tflock"
 	ifNoneMatch := func(in *s3.PutObjectInput) { in.IfNoneMatch = aws.String("*") }
@@ -100,8 +117,7 @@ func TestSDKPutObjectIfNoneMatch(t *testing.T) {
 
 // If-Match through the SDK refuses a stale ETag with a typed 412 and accepts
 // the current one, which returns the new object's ETag.
-func TestSDKPutObjectIfMatch(t *testing.T) {
-	client := sdkClient(t)
+func sdkPutIfMatch(t *testing.T, client *s3.Client) {
 	ctx := context.Background()
 	const key = "state/default.tfstate"
 	none := func(*s3.PutObjectInput) {}
