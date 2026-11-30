@@ -9,7 +9,8 @@
 # shifted ports, creates a bucket, runs init and plan, then holds the lock with
 # a paused apply and shows a second plan is refused until the apply ends.
 #
-# Usage:
+# Usage (test procedure, only for an operator who is authorized to start a
+# local test cluster and to apply Terraform state to it):
 #   scripts/terraform-lockfile.sh
 #
 # Environment:
