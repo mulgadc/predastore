@@ -55,6 +55,15 @@ type recoveredPrepareStore interface {
 
 var _ recoveredPrepareStore = (*engine.Store)(nil)
 
+// recoveredSettleStore settles a shard that a restart moved aside before its
+// writer committed or aborted it.
+type recoveredSettleStore interface {
+	CommitRecovered(ctx context.Context, key [32]byte, index uint32, epoch uint64) (bool, error)
+	AbortRecovered(ctx context.Context, key [32]byte, index uint32, epoch uint64) error
+}
+
+var _ recoveredSettleStore = (*engine.Store)(nil)
+
 var _ Store = (*engine.Store)(nil)
 
 // Config is everything one blob node runs on. The listeners arrive already
@@ -414,7 +423,13 @@ func (s *Server) handleCommit(ctx context.Context, h Request, stream transport.S
 	if h.Epoch == 0 {
 		return respond(stream, &Response{Err: "no write epoch specified"})
 	}
-	published, err := s.store.Commit(h.Key, h.Index, h.Epoch)
+	commit := s.store.Commit
+	if store, ok := s.store.(recoveredSettleStore); ok {
+		commit = func(key [32]byte, index uint32, epoch uint64) (bool, error) {
+			return store.CommitRecovered(ctx, key, index, epoch)
+		}
+	}
+	published, err := commit(h.Key, h.Index, h.Epoch)
 	if err != nil {
 		if errors.Is(err, engine.ErrNotPrepared) {
 			return respond(stream, &Response{Err: ErrCodeNotPrepared})
@@ -444,7 +459,13 @@ func (s *Server) handleAbort(ctx context.Context, h Request, stream transport.St
 	} else if open {
 		return respond(stream, &Response{Epoch: h.Epoch, Open: true})
 	}
-	if err := s.store.Abort(h.Key, h.Index, h.Epoch); err != nil {
+	abort := s.store.Abort
+	if store, ok := s.store.(recoveredSettleStore); ok {
+		abort = func(key [32]byte, index uint32, epoch uint64) error {
+			return store.AbortRecovered(ctx, key, index, epoch)
+		}
+	}
+	if err := abort(h.Key, h.Index, h.Epoch); err != nil {
 		return respond(stream, &Response{Err: fmt.Sprintf("abort: %v", err)})
 	}
 	return respond(stream, &Response{Epoch: h.Epoch})

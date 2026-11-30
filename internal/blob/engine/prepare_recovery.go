@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"github.com/dgraph-io/badger/v4"
+	"github.com/mulgadc/predastore/internal/gate/model"
 )
 
 type prepareAuthority = func(context.Context, [32]byte, uint32, uint64) (bool, error)
@@ -470,4 +471,117 @@ func (a prepareFragmentAnchor) check(frag *fragment, index, size int64, bodyLen 
 		return fmt.Errorf("%w: inconsistent prepared fragment length", ErrIntegrity)
 	}
 	return nil
+}
+
+var errNoRecoveryAuthority = errors.New("no placement authority can check a recovered shard")
+
+// CommitRecovered commits an epoch. If a restart moved the prepared shard
+// aside, it publishes that shard once placement names the epoch, so a writer
+// that outlives the restart can still commit it.
+func (store *Store) CommitRecovered(ctx context.Context, key [32]byte, index uint32, epoch uint64) (bool, error) {
+	published, err := store.Commit(key, index, epoch)
+	if !errors.Is(err, ErrNotPrepared) {
+		return published, err
+	}
+	candidate, found, lookupErr := store.deferredAt(key, index, epoch)
+	if lookupErr != nil {
+		return false, lookupErr
+	}
+	if !found {
+		return false, err
+	}
+	named, nameErr := store.deferredNamed(ctx, candidate)
+	if nameErr != nil {
+		return false, nameErr
+	}
+	if !named {
+		return false, err
+	}
+	if verifyErr := store.verifyPrepareExtentContext(ctx, key, index, candidate.ext); verifyErr != nil {
+		if errors.Is(verifyErr, ErrIntegrity) || errors.Is(verifyErr, os.ErrNotExist) {
+			slog.WarnContext(ctx, "cannot commit recovered shard", "segment", candidate.ext.SegNum, "offset", candidate.ext.Off, "error", verifyErr)
+			return false, err
+		}
+		return false, verifyErr
+	}
+	if publishErr := store.publishDeferredPrepare(key, index, epoch, candidate.ext); publishErr != nil {
+		return false, publishErr
+	}
+	return store.Commit(key, index, epoch)
+}
+
+// AbortRecovered aborts an epoch. It also drops the shard a restart moved
+// aside at that exact epoch, but only when placement authority confirms that
+// no record names it. An unanswered check keeps the shard and fails the abort.
+func (store *Store) AbortRecovered(ctx context.Context, key [32]byte, index uint32, epoch uint64) error {
+	if err := store.Abort(key, index, epoch); err != nil {
+		return err
+	}
+	candidate, found, err := store.deferredAt(key, index, epoch)
+	if err != nil || !found {
+		return err
+	}
+	if !store.hasDeferredAuthority(candidate) {
+		return errNoRecoveryAuthority
+	}
+	named, err := store.deferredNamed(ctx, candidate)
+	if err != nil || named {
+		return err
+	}
+	return store.dropDeferred(deferredKey(MakeKey(key, index), epoch), epoch)
+}
+
+// deferredAt reads the recovered row of one exact shard position and epoch.
+func (store *Store) deferredAt(key [32]byte, index uint32, epoch uint64) (deferredCandidate, bool, error) {
+	var candidate deferredCandidate
+	found := false
+	err := store.index.View(func(txn *badger.Txn) error {
+		raw, err := readRaw(txn, deferredKey(MakeKey(key, index), epoch))
+		if errors.Is(err, badger.ErrKeyNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		ext, held, err := decodeIndexValue(raw)
+		if err != nil || held != epoch {
+			return err
+		}
+		candidate = deferredCandidate{shard: prepareRecoveryKey{key: key, index: index, epoch: epoch}, ext: ext}
+		if len(raw) == deferredValueSize && raw[preparedValueSize] == deferredPart {
+			candidate.part = model.MultipartPlacement(raw[preparedValueSize+1:]).Key()
+		}
+		found = true
+		return nil
+	})
+	return candidate, found, err
+}
+
+func (store *Store) hasDeferredAuthority(candidate deferredCandidate) bool {
+	if candidate.part != "" {
+		return store.startupPartRecovery != nil
+	}
+	return store.authorizeRecovered != nil
+}
+
+// dropDeferred tombstones and removes one recovered row if it still holds epoch.
+func (store *Store) dropDeferred(row []byte, epoch uint64) error {
+	for {
+		err := store.index.Update(func(txn *badger.Txn) error {
+			ext, held, err := readIndexValue(txn, row)
+			if errors.Is(err, badger.ErrKeyNotFound) {
+				return nil
+			}
+			if err != nil || held != epoch {
+				return err
+			}
+			if err := txn.Set(tombstoneKey(ext.SegNum, ext.Off), tombstoneValue(ext.PSize)); err != nil {
+				return err
+			}
+			return txn.Delete(row)
+		})
+		if !errors.Is(err, badger.ErrConflict) {
+			return err
+		}
+	}
 }

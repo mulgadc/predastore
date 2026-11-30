@@ -454,7 +454,12 @@ type intentGate struct {
 func newIntentGate(t *testing.T) *intentGate {
 	t.Helper()
 	bc, ids := startBlobNodes(t, 4)
-	store := newGateMeta()
+	return newIntentGateOn(t, newGateMeta(), bc, ids)
+}
+
+// newIntentGateOn is an intent gate over the given meta store and blob nodes.
+func newIntentGateOn(t *testing.T, store *gateMeta, bc *blob.Client, ids []config.NodeID) *intentGate {
+	t.Helper()
 	g := &intentGate{
 		t: t, store: store, bc: bc, ring: placement.NewRing(ids),
 		cfg: handlers.Config{
