@@ -501,6 +501,7 @@ func (g *intentGate) serve(h http.Handler, method, key string, body []byte, head
 	}
 	ctx := handlers.WithObject(handlers.WithBucket(context.Background(), model.Bucket{Name: "bkt"}),
 		model.Object{Bucket: model.Bucket{Name: "bkt"}, Key: key})
+	ctx = handlers.WithAuthorizedBucket(ctx, &model.BucketMetadata{Name: "bkt"})
 	req := httptest.NewRequest(method, "/bkt/"+key, rd).WithContext(ctx)
 	req.ContentLength = int64(len(body))
 	maps.Copy(req.Header, header)

@@ -260,6 +260,7 @@ func (w *realMetaWriter) write() error {
 func (h *realMetaHost) serve(key string, body []byte, header http.Header) *httptest.ResponseRecorder {
 	bucket := model.Bucket{Name: realMetaBucket}
 	ctx := handlers.WithObject(handlers.WithBucket(context.Background(), bucket), model.Object{Bucket: bucket, Key: key})
+	ctx = handlers.WithAuthorizedBucket(ctx, &model.BucketMetadata{Name: realMetaBucket, AccountID: "123456789012"})
 	req := httptest.NewRequest(http.MethodPut, "/"+realMetaBucket+"/"+key, bytes.NewReader(body)).WithContext(ctx)
 	req.ContentLength = int64(len(body))
 	maps.Copy(req.Header, header)

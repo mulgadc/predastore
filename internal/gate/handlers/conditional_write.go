@@ -478,9 +478,12 @@ func checkFailed(current []meta.TxnValue, c meta.TxnCheck) bool {
 }
 
 // pinBucket reads the bucket record from the leader and the check that pins
-// it. A record that is gone, or is not the one the request was authorized
-// against, means the bucket the caller addressed no longer exists.
+// it. The record must be the one the ownership check authorized: a bucket that
+// check did not find, or one gone or replaced since, answers NoSuchBucket.
 func pinBucket(ctx context.Context, mc MetaClient, cache *BucketCache, bucket string, authorized *model.BucketMetadata) (meta.TxnCheck, error) {
+	if authorized == nil {
+		return meta.TxnCheck{}, model.ErrNoSuchBucketError.WithResource(bucket)
+	}
 	stored := TableKey(model.TableBuckets, bucket)
 	declared := cache != nil && cache.isDeclared(bucket)
 	row, err := mc.LeaderGet(ctx, stored)
@@ -492,7 +495,7 @@ func pinBucket(ctx context.Context, mc MetaClient, cache *BucketCache, bucket st
 	case err != nil:
 		return meta.TxnCheck{}, model.NewS3Error(model.ErrInternalError, err.Error(), 500)
 	}
-	if authorized != nil && !declared {
+	if !declared {
 		var rec model.BucketMetadata
 		if err := gob.NewDecoder(bytes.NewReader(row)).Decode(&rec); err != nil {
 			return meta.TxnCheck{}, model.NewS3Error(model.ErrInternalError, "failed to decode bucket metadata: "+err.Error(), 500)

@@ -168,8 +168,12 @@ func (h *restartHost) conditionalCreate(object string, body []byte) string {
 			Region: h.cfg.Region, DataShards: h.cfg.RS.Data, ParityShards: h.cfg.RS.Parity, Epochs: epochs,
 		})
 
+		authorized, err := handlers.ResolveBucketMetadata(h.t.Context(), mc, handlers.Config{}, restartBucket)
+		require.NoError(h.t, err)
+		require.NotNil(h.t, authorized, "setup: the bucket must exist")
 		reqCtx := handlers.WithObject(handlers.WithBucket(h.t.Context(), model.Bucket{Name: restartBucket}),
 			model.Object{Bucket: model.Bucket{Name: restartBucket}, Key: object})
+		reqCtx = handlers.WithAuthorizedBucket(reqCtx, authorized)
 		req := httptest.NewRequest(http.MethodPut, "/"+restartBucket+"/"+object, bytes.NewReader(body)).WithContext(reqCtx)
 		req.ContentLength = int64(len(body))
 		req.Header.Set("If-None-Match", "*")

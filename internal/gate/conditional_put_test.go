@@ -319,20 +319,26 @@ func TestConditionalPutOfAnEmptyObject(t *testing.T) {
 }
 
 // pausedMeta holds the first conditional object transaction until the test
-// resumes it. Get answers a stale row where one is set, as a lagging follower.
+// resumes it. Get answers a stale row where one is set, as a lagging follower,
+// and runs afterGet once a read is taken and before it is answered.
 type pausedMeta struct {
 	*fakeMeta
 
 	reached, resume chan struct{}
 	once            sync.Once
 	stale           map[string][]byte
+	afterGet        func(key string)
 }
 
 func (m *pausedMeta) Get(ctx context.Context, key string) ([]byte, error) {
 	if row, ok := m.stale[key]; ok {
 		return row, nil
 	}
-	return m.fakeMeta.Get(ctx, key)
+	row, err := m.fakeMeta.Get(ctx, key)
+	if hook := m.afterGet; hook != nil {
+		hook(key)
+	}
+	return row, err
 }
 
 func (m *pausedMeta) Txn(ctx context.Context, checks []meta.TxnCheck, writes []meta.TxnWrite) (meta.TxnOutcome, []meta.TxnValue, error) {
@@ -465,4 +471,33 @@ func TestConditionalPutAuthorizedOnAStaleBucketRecordIsRefused(t *testing.T) {
 	assert.Contains(t, rr.Body.String(), "<Code>NoSuchBucket</Code>")
 	assert.Equal(t, mutations, g.blob.mutationCount(), "a shard moved for a refused write")
 	g.requireNothingOf("shared", "lock")
+}
+
+// A conditional create whose ownership check found no bucket never publishes
+// into the bucket another account creates before the write reads the leader.
+// Verifies: Q-68.
+func TestConditionalPutDoesNotPublishIntoABucketCreatedAfterItsOwnershipCheck(t *testing.T) {
+	g := newTwoAccountGate(t)
+	close(g.meta.resume)
+	bucketKey := handlers.TableKey(model.TableBuckets, "shared")
+	created := false
+	g.meta.afterGet = func(key string) {
+		if key != bucketKey || created {
+			return
+		}
+		created = true
+		rr := g.do(keyOther, http.MethodPut, "/shared", nil, nil)
+		require.Equal(t, http.StatusOK, rr.Code, "create: %s", rr.Body.String())
+	}
+
+	rr := g.do(keyOwner, http.MethodPut, "/shared/lock", []byte("from account A"),
+		http.Header{"If-None-Match": {"*"}})
+
+	require.True(t, created, "the ownership check never read the bucket record")
+	assert.Equal(t, http.StatusNotFound, rr.Code, "body: %s", rr.Body.String())
+	assert.Contains(t, rr.Body.String(), "<Code>NoSuchBucket</Code>")
+	g.requireNothingOf("shared", "lock")
+	rr = g.do(keyOther, http.MethodGet, "/shared/lock", nil, nil)
+	assert.Equal(t, http.StatusNotFound, rr.Code, "body: %s", rr.Body.String())
+	assert.Contains(t, rr.Body.String(), "<Code>NoSuchKey</Code>")
 }

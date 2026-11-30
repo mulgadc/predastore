@@ -35,7 +35,7 @@ func WithAuthorizedBucket(ctx context.Context, bucket *model.BucketMetadata) con
 }
 
 // authorizedBucketFrom returns the record the request was authorized against,
-// or nil when no ownership check ran.
+// or nil when the ownership check found no bucket or did not run.
 func authorizedBucketFrom(ctx context.Context) *model.BucketMetadata {
 	bucket, _ := ctx.Value(authorizedBucketKey{}).(*model.BucketMetadata)
 	return bucket

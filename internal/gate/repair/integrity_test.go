@@ -258,6 +258,7 @@ func serveS3(h http.Handler, method, key string, body []byte) *httptest.Response
 	}
 	ctx := handlers.WithBucket(context.Background(), model.Bucket{Name: "bkt"})
 	ctx = handlers.WithObject(ctx, model.Object{Bucket: model.Bucket{Name: "bkt"}, Key: key})
+	ctx = handlers.WithAuthorizedBucket(ctx, &model.BucketMetadata{Name: "bkt"})
 	req := httptest.NewRequest(method, "/bkt/"+key, rd).WithContext(ctx)
 	req.ContentLength = int64(len(body))
 	rr := httptest.NewRecorder()
