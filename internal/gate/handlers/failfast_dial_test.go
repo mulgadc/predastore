@@ -122,10 +122,12 @@ func TestWritesReturnToFullWidthWhenASilentHolderAnswers(t *testing.T) {
 		key := fmt.Sprintf("after-thaw-%d", i)
 		rr := g.put(key, []byte("body of "+key))
 		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
-		if onNode3(key) {
-			t.Logf("first shard on node 3 after %s and %d PUTs", time.Since(thaw), i+1)
+		reached := onNode3(key)
+		elapsed := time.Since(thaw)
+		require.Less(t, elapsed, 10*time.Second, "no PUT reached node 3 within 10 s of it answering")
+		if reached {
+			t.Logf("first shard on node 3 after %s and %d PUTs", elapsed, i+1)
 			break
 		}
-		require.Less(t, time.Since(thaw), 10*time.Second, "no PUT reached node 3 within 10 s of it answering")
 	}
 }

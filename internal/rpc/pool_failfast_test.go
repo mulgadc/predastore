@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,10 +39,18 @@ type scriptedTransport struct {
 	calls    atomic.Int32
 	outcomes chan dialOutcome
 	stop     chan struct{}
+
+	mu     sync.Mutex
+	bounds []time.Duration
 }
 
 func (s *scriptedTransport) Dial(ctx context.Context, _ net.Addr) (transport.Conn, error) {
 	s.calls.Add(1)
+	if deadline, ok := ctx.Deadline(); ok {
+		s.mu.Lock()
+		s.bounds = append(s.bounds, time.Until(deadline))
+		s.mu.Unlock()
+	}
 	select {
 	case o := <-s.outcomes:
 		return o.conn, o.err
@@ -528,4 +537,29 @@ func BenchmarkDialFailFastParallel(b *testing.B) {
 			}
 		}
 	})
+}
+
+// A redial to a node that is down gets the short bound, and the first dial
+// keeps the pool's own, so a node that answers again gets shards soon after.
+func TestRedialToADownNodeHasTheShortBound(t *testing.T) {
+	r := newFailFastRig(t, WithFailFastDial([]config.NodeID{2}), WithDialTimeout(time.Minute))
+	r.timeOutFirstDial()
+	if _, err := r.pool.Dial(context.Background(), 2); !errors.Is(err, ErrPeerSilent) {
+		t.Fatalf("got %v, want ErrPeerSilent", err)
+	}
+	r.tr.outcomes <- dialOutcome{err: handshakeTimeoutError{}}
+	waitFor(t, "the redial to end", func() bool { return !r.redialing(2) })
+
+	r.tr.mu.Lock()
+	bounds := slices.Clone(r.tr.bounds)
+	r.tr.mu.Unlock()
+	if len(bounds) != 2 {
+		t.Fatalf("got %d dial bounds, want 2", len(bounds))
+	}
+	if bounds[0] <= silentRedialTimeout {
+		t.Fatalf("first dial bound %s, want the pool's dial timeout", bounds[0])
+	}
+	if bounds[1] > silentRedialTimeout {
+		t.Fatalf("redial bound %s, want at most %s", bounds[1], silentRedialTimeout)
+	}
 }

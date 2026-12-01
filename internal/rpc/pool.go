@@ -36,6 +36,11 @@ var ErrPeerSilent = errors.New("peer did not answer its last dial; this dial was
 // and three in a row is not a connection worth keeping.
 const maxStreamStalls = 3
 
+// silentRedialTimeout bounds a redial to a node that is down. A peer that
+// answers again completes a handshake well inside it, so the time from its
+// return to its next shard is this bound plus the gap to the next request.
+const silentRedialTimeout = 2 * time.Second
+
 type PoolOption func(*ConnPool)
 
 // WithDialTimeout bounds a single dial. It does not bound Dial, which stops
@@ -225,9 +230,13 @@ func (p *ConnPool) await(ctx context.Context, ch <-chan singleflight.Result) (tr
 func (p *ConnPool) dial(remote config.NodeID) (any, error) {
 	s := p.silent[remote]
 	var placed uint64
+	bound := p.dialTimeout
 	if s != nil {
 		p.mu.RLock()
 		placed = s.placed
+		if s.err != nil {
+			bound = min(bound, silentRedialTimeout)
+		}
 		p.mu.RUnlock()
 	}
 
@@ -240,7 +249,7 @@ func (p *ConnPool) dial(remote config.NodeID) (any, error) {
 		return nil, err
 	}
 
-	dialCtx, cancelTimeout := context.WithTimeout(context.Background(), p.dialTimeout)
+	dialCtx, cancelTimeout := context.WithTimeout(context.Background(), bound)
 	conn, err := route.Transport.Dial(dialCtx, route.Addr)
 	cancelTimeout()
 	if err != nil {
