@@ -57,14 +57,15 @@ func WithFailFastDial(nodes []config.NodeID) PoolOption {
 }
 
 // silence is the fail-fast state of one listed node, guarded by the pool's mu.
-// err is the last dial timeout and is nil while the node answers. redials
-// counts the background redials started, each one call into the group.
+// err is the last dial timeout and is nil while the node answers. joins counts
+// calls into the group and placed counts connections placed for the node.
 type silence struct {
 	err       error
 	since     time.Time
 	redialing bool
-	redials   int
+	joins     int
 	waiting   int
+	placed    uint64
 }
 
 // pooled is a connection, which side opened it, and the run of streams it has
@@ -159,34 +160,37 @@ func (p *ConnPool) Dial(ctx context.Context, remote config.NodeID) (transport.Co
 	dial := func() (any, error) { return p.dial(remote) }
 
 	s := p.silent[remote]
-	waitingWhileDown := false
-	if s != nil {
-		p.mu.Lock()
-		if s.err != nil && !p.waitWhileSilent {
-			// The last timeout is text, not wrapped: this dial did not time out,
-			// and a caller that checks for a timeout must not count it as one.
-			err := fmt.Errorf("dial node %d: %w (last dial %s ago: %s)", remote, ErrPeerSilent, time.Since(s.since).Round(time.Millisecond), s.err.Error())
-			if !s.redialing {
-				s.redialing = true
-				s.redials++
-				// Only the caller that starts the redial registers with the
-				// group, so a long outage leaves no waiter behind per call.
-				go p.endRedial(s, p.sf.DoChan(key, dial))
-			}
-			p.mu.Unlock()
-			return nil, err
-		}
-		waitingWhileDown = s.err != nil
-		s.waiting++
-		p.mu.Unlock()
-		defer func() {
-			p.mu.Lock()
-			s.waiting--
-			p.mu.Unlock()
-		}()
+	if s == nil {
+		return p.await(ctx, p.sf.DoChan(key, dial))
 	}
 
+	// The check and the join are one step under mu. Only a dial marks a node
+	// down, and it takes mu to do so, so no dial times out between the two.
+	p.mu.Lock()
+	if s.err != nil && !p.waitWhileSilent {
+		// The last timeout is text, not wrapped: this dial did not time out,
+		// and a caller that checks for a timeout must not count it as one.
+		err := fmt.Errorf("dial node %d: %w (last dial %s ago: %s)", remote, ErrPeerSilent, time.Since(s.since).Round(time.Millisecond), s.err.Error())
+		if !s.redialing {
+			s.redialing = true
+			s.joins++
+			// Only the caller that starts the redial registers with the
+			// group, so a long outage leaves no waiter behind per call.
+			go p.endRedial(s, p.sf.DoChan(key, dial))
+		}
+		p.mu.Unlock()
+		return nil, err
+	}
+	waitingWhileDown := s.err != nil
+	s.waiting++
+	s.joins++
 	ch := p.sf.DoChan(key, dial)
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		s.waiting--
+		p.mu.Unlock()
+	}()
 	if waitingWhileDown {
 		start := time.Now()
 		defer func() {
@@ -194,7 +198,11 @@ func (p *ConnPool) Dial(ctx context.Context, remote config.NodeID) (transport.Co
 				"node", remote, "waited", 1, "wait_ms", time.Since(start).Milliseconds())
 		}()
 	}
+	return p.await(ctx, ch)
+}
 
+// await is the result of the dial a caller joined, or its own context's end.
+func (p *ConnPool) await(ctx context.Context, ch <-chan singleflight.Result) (transport.Conn, error) {
 	select {
 	case res := <-ch:
 		// A failed dial carries no connection, so the assertion below only
@@ -215,6 +223,14 @@ func (p *ConnPool) Dial(ctx context.Context, remote config.NodeID) (transport.Co
 // dial opens a connection to a node and offers it to the pool. It runs
 // detached from every caller, so only its own result marks a node silent.
 func (p *ConnPool) dial(remote config.NodeID) (any, error) {
+	s := p.silent[remote]
+	var placed uint64
+	if s != nil {
+		p.mu.RLock()
+		placed = s.placed
+		p.mu.RUnlock()
+	}
+
 	if conn, err := p.held(remote); conn != nil || err != nil {
 		return conn, err
 	}
@@ -229,8 +245,8 @@ func (p *ConnPool) dial(remote config.NodeID) (any, error) {
 	cancelTimeout()
 	if err != nil {
 		err = fmt.Errorf("dial node %d: %w", remote, err)
-		if s := p.silent[remote]; s != nil && isDialTimeout(err) {
-			p.markSilent(remote, s, err)
+		if s != nil && isDialTimeout(err) {
+			p.markSilent(remote, s, err, placed)
 		}
 		return nil, err
 	}
@@ -260,10 +276,15 @@ func (p *ConnPool) endRedial(s *silence, ch <-chan singleflight.Result) {
 	p.mu.Unlock()
 }
 
-// markSilent records a dial to a listed node that timed out. Only the first
-// timeout after the node answered is logged, so an outage logs one line here.
-func (p *ConnPool) markSilent(remote config.NodeID, s *silence, err error) {
+// markSilent records a dial to a listed node that timed out. A connection
+// placed for the node since the dial began makes the timeout stale. Only the
+// first timeout after the node answered is logged.
+func (p *ConnPool) markSilent(remote config.NodeID, s *silence, err error, placed uint64) {
 	p.mu.Lock()
+	if s.placed != placed {
+		p.mu.Unlock()
+		return
+	}
 	first := s.err == nil
 	if first {
 		s.since = time.Now()
@@ -367,9 +388,12 @@ func (p *ConnPool) place(remote config.NodeID, c transport.Conn, dialed bool) (k
 		e.conn.Close()
 	}
 	p.conns[remote] = pooled{conn: c, dialed: dialed}
-	if s := p.silent[remote]; s != nil && s.err != nil {
-		answered, down = true, time.Since(s.since)
-		s.err = nil
+	if s := p.silent[remote]; s != nil {
+		s.placed++
+		if s.err != nil {
+			answered, down = true, time.Since(s.since)
+			s.err = nil
+		}
 	}
 	return c, true, answered, down
 }

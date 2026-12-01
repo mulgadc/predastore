@@ -17,14 +17,13 @@ import (
 )
 
 // failFastGate is an RS(2,1) gate over three pipe blob nodes whose servers the
-// test starts and stops. A node with a listener and no server takes each dial
+// test starts. A node with a listener and no server takes each dial
 // and never answers it, as a frozen node does.
 type failFastGate struct {
 	*realStoreGate
 
 	pool      *rpc.ConnPool
 	listeners map[config.NodeID]transport.Listener
-	stops     map[config.NodeID]func()
 }
 
 func newFailFastGate(t testing.TB, dialTimeout time.Duration) *failFastGate {
@@ -34,7 +33,7 @@ func newFailFastGate(t testing.TB, dialTimeout time.Duration) *failFastGate {
 	ids := []config.NodeID{1, 2, 3}
 
 	nodes := []config.Node{{ID: clientNode, Role: config.RoleBlob, Port: basePort + int(clientNode)}}
-	g := &failFastGate{listeners: map[config.NodeID]transport.Listener{}, stops: map[config.NodeID]func(){}}
+	g := &failFastGate{listeners: map[config.NodeID]transport.Listener{}}
 	for _, id := range ids {
 		nodes = append(nodes, config.Node{ID: id, Role: config.RoleBlob, Port: basePort + int(id)})
 		tr := transport.NewPipeTransport(host, basePort+int(id))
@@ -73,7 +72,7 @@ func newFailFastGate(t testing.TB, dialTimeout time.Duration) *failFastGate {
 	return g
 }
 
-// start runs a blob server on a node's listener. stop ends it.
+// start runs a blob server on a node's listener until the test ends.
 func (g *failFastGate) start(t testing.TB, id config.NodeID) {
 	t.Helper()
 	srv, err := blob.New(blob.Config{
@@ -86,20 +85,15 @@ func (g *failFastGate) start(t testing.TB, id config.NodeID) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- srv.Run(ctx) }()
-	stopped := false
-	g.stops[id] = func() {
-		if !stopped {
-			stopped = true
-			cancel()
-			<-done
-		}
-	}
-	t.Cleanup(g.stops[id])
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
 }
 
-// After a silent holder answers again, the gate writes full stripes to it: a
-// later object survives the loss of another holder, which an object written
-// while the holder was down does not.
+// After a silent holder answers again, PUTs that keep arriving write full
+// stripes to it within 10 s. A key is on node 3 if it reads with node 1 shut
+// out of reads, which an object written while node 3 was silent cannot.
 func TestWritesReturnToFullWidthWhenASilentHolderAnswers(t *testing.T) {
 	const dialTimeout = 2 * time.Second
 	g := newFailFastGate(t, dialTimeout)
@@ -110,28 +104,28 @@ func TestWritesReturnToFullWidthWhenASilentHolderAnswers(t *testing.T) {
 	require.Equal(t, http.StatusOK, first.Code, first.Body.String())
 
 	start := time.Now()
-	degraded := []byte("written after node 3 failed fast")
-	rr := g.put("degraded", degraded)
+	rr := g.put("degraded", []byte("written after node 3 failed fast"))
 	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 	require.Less(t, time.Since(start), dialTimeout/2,
 		"a PUT after the first waited for a dial to the silent node")
 
+	onNode3 := func(key string) bool {
+		g.bc.downForReads(1)
+		defer g.bc.downForReads()
+		return g.get(key).Code == http.StatusOK
+	}
+	require.False(t, onNode3("degraded"), "a key written while node 3 was silent reads without node 1, so the check proves nothing")
+
 	g.start(t, 3)
-	require.Eventually(t, func() bool {
-		_, err := g.pool.Dial(context.Background(), 3)
-		return err == nil
-	}, 10*time.Second, 10*time.Millisecond, "the pool never reconnected to node 3")
-
-	full := []byte("written after node 3 answered")
-	rr = g.put("full", full)
-	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
-
-	g.stops[1]()
-	rr = g.get("full")
-	require.Equal(t, http.StatusOK, rr.Code, "an object written after node 3 answered is not on node 3: %s", rr.Body.String())
-	require.Equal(t, full, rr.Body.Bytes())
-
-	// The control: with one holder left, the degraded object cannot be read.
-	rr = g.get("degraded")
-	require.NotEqual(t, http.StatusOK, rr.Code, "the degraded object was readable from one node, so the check above proves nothing")
+	thaw := time.Now()
+	for i := 0; ; i++ {
+		key := fmt.Sprintf("after-thaw-%d", i)
+		rr := g.put(key, []byte("body of "+key))
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		if onNode3(key) {
+			t.Logf("first shard on node 3 after %s and %d PUTs", time.Since(thaw), i+1)
+			break
+		}
+		require.Less(t, time.Since(thaw), 10*time.Second, "no PUT reached node 3 within 10 s of it answering")
+	}
 }

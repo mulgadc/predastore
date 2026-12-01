@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,7 @@ type scriptedTransport struct {
 
 	calls    atomic.Int32
 	outcomes chan dialOutcome
+	stop     chan struct{}
 }
 
 func (s *scriptedTransport) Dial(ctx context.Context, _ net.Addr) (transport.Conn, error) {
@@ -43,6 +45,8 @@ func (s *scriptedTransport) Dial(ctx context.Context, _ net.Addr) (transport.Con
 	select {
 	case o := <-s.outcomes:
 		return o.conn, o.err
+	case <-s.stop:
+		return nil, transport.ErrTransportClosed
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -57,10 +61,10 @@ type failFastRig struct {
 	pool *ConnPool
 	tr   *scriptedTransport
 	peer *transport.PipeTransport
-	t    *testing.T
+	t    testing.TB
 }
 
-func newFailFastRig(t *testing.T, opts ...PoolOption) *failFastRig {
+func newFailFastRig(t testing.TB, opts ...PoolOption) *failFastRig {
 	t.Helper()
 	own := transport.NewPipeTransport(t.Name(), 1)
 	peer := transport.NewPipeTransport(t.Name(), 2)
@@ -77,7 +81,8 @@ func newFailFastRig(t *testing.T, opts ...PoolOption) *failFastRig {
 		}
 	}()
 
-	tr := &scriptedTransport{PipeTransport: own, outcomes: make(chan dialOutcome)}
+	tr := &scriptedTransport{PipeTransport: own, outcomes: make(chan dialOutcome), stop: make(chan struct{})}
+	t.Cleanup(func() { close(tr.stop) })
 	res := &Resolver{
 		routes: map[config.NodeID]Route{
 			2: {Transport: tr, Addr: peer.Addr()},
@@ -115,6 +120,12 @@ func (r *failFastRig) waiting(node config.NodeID) int {
 	r.pool.mu.RLock()
 	defer r.pool.mu.RUnlock()
 	return r.pool.silent[node].waiting
+}
+
+func (r *failFastRig) joins(node config.NodeID) int {
+	r.pool.mu.RLock()
+	defer r.pool.mu.RUnlock()
+	return r.pool.silent[node].joins
 }
 
 func (r *failFastRig) redialing(node config.NodeID) bool {
@@ -205,6 +216,10 @@ func TestDialFailsFastAfterADialTimesOut(t *testing.T) {
 	if !errors.Is(err, ErrPeerSilent) {
 		t.Fatalf("dial 2: got %v, want ErrPeerSilent", err)
 	}
+	// This dial was not attempted, so it must not read as a timeout.
+	if isDialTimeout(err) {
+		t.Fatalf("dial 2: %v reads as a dial timeout", err)
+	}
 	waitFor(t, "the background redial", func() bool { return r.tr.calls.Load() == 2 })
 
 	for i := 3; i <= 100; i++ {
@@ -218,11 +233,8 @@ func TestDialFailsFastAfterADialTimesOut(t *testing.T) {
 	if calls := r.tr.calls.Load(); calls != 2 {
 		t.Fatalf("100 Dial calls made %d transport dials, want 2", calls)
 	}
-	r.pool.mu.RLock()
-	redials := r.pool.silent[2].redials
-	r.pool.mu.RUnlock()
-	if redials != 1 {
-		t.Fatalf("99 fail-fast calls joined the group %d times, want 1", redials)
+	if joins := r.joins(2); joins != 2 {
+		t.Fatalf("100 Dial calls joined the group %d times, want 2: the first dial and one redial", joins)
 	}
 
 	conn := r.peerConn()
@@ -408,7 +420,7 @@ func TestCallersThatWaitOnASilentPeerAreCounted(t *testing.T) {
 	for i := range results {
 		results[i] = r.dialAsync(context.Background(), 2)
 	}
-	waitFor(t, "10 callers on the first dial", func() bool { return r.waiting(2) == 10 })
+	waitFor(t, "10 callers on the first dial", func() bool { return r.joins(2) == 10 && r.waiting(2) == 10 })
 	r.tr.outcomes <- dialOutcome{err: handshakeTimeoutError{}}
 	for _, res := range results {
 		if got := <-res; !isDialTimeout(got.err) {
@@ -436,4 +448,84 @@ func TestCallersThatWaitOnASilentPeerAreCounted(t *testing.T) {
 	if w := attr(waited[0], "waited").Int64(); w != 1 {
 		t.Fatalf("defect record waited=%d, want 1", w)
 	}
+}
+
+// No caller waits on a redial: a caller either joined the dial that timed out,
+// or it fails fast. Callers race the first timeout, and the redial they start
+// is never answered, so a caller that joined it would not return.
+func TestNoCallerWaitsOnARedial(t *testing.T) {
+	for round := range 200 {
+		t.Run(strconv.Itoa(round), func(t *testing.T) { noCallerWaitsOnARedial(t) })
+	}
+}
+
+func noCallerWaitsOnARedial(t *testing.T) {
+	r := newFailFastRig(t, WithFailFastDial([]config.NodeID{2}), WithDialTimeout(time.Minute))
+	start := make(chan struct{})
+	results := make(chan error, 20)
+	for range 20 {
+		go func() {
+			<-start
+			_, err := r.pool.Dial(context.Background(), 2)
+			results <- err
+		}()
+	}
+	close(start)
+	r.tr.outcomes <- dialOutcome{err: handshakeTimeoutError{}}
+	for range 20 {
+		select {
+		case err := <-results:
+			if !errors.Is(err, ErrPeerSilent) && !isDialTimeout(err) {
+				t.Fatalf("got %v, want the timeout or ErrPeerSilent", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a caller waited on the redial")
+		}
+	}
+}
+
+// A timeout from a redial that began before a donation is stale: the donated
+// connection ended the silence, so a dial after it drops is waited on.
+func TestStaleTimeoutAfterADonationIsIgnored(t *testing.T) {
+	r := newFailFastRig(t, WithFailFastDial([]config.NodeID{2}))
+	r.timeOutFirstDial()
+	if _, err := r.pool.Dial(context.Background(), 2); !errors.Is(err, ErrPeerSilent) {
+		t.Fatalf("got %v, want ErrPeerSilent", err)
+	}
+	waitFor(t, "the redial to reach the transport", func() bool { return r.tr.calls.Load() == 2 })
+
+	donated := r.peerConn()
+	if !r.pool.Donate(donated) {
+		t.Fatal("pool refused the donation")
+	}
+	r.tr.outcomes <- dialOutcome{err: handshakeTimeoutError{}}
+	waitFor(t, "the redial to end", func() bool { return !r.redialing(2) })
+
+	r.pool.Evict(donated)
+	next := r.dialAsync(context.Background(), 2)
+	fresh := r.peerConn()
+	r.tr.outcomes <- dialOutcome{conn: fresh}
+	if got := <-next; got.err != nil || got.conn != fresh {
+		t.Fatalf("dial after eviction: got %v, %v; want a new connection", got.conn, got.err)
+	}
+}
+
+// BenchmarkDialFailFastParallel is Dial to a silent node from many callers at
+// once: each call takes the pool's lock and returns ErrPeerSilent.
+func BenchmarkDialFailFastParallel(b *testing.B) {
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	b.Cleanup(func() { slog.SetDefault(previous) })
+	r := newFailFastRig(b, WithFailFastDial([]config.NodeID{2}))
+	r.timeOutFirstDial()
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := r.pool.Dial(context.Background(), 2); !errors.Is(err, ErrPeerSilent) {
+				b.Errorf("got %v, want ErrPeerSilent", err)
+				return
+			}
+		}
+	})
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -101,6 +102,35 @@ func BenchmarkPutObjectSilentHolder(b *testing.B) {
 					b.Fatalf("put: %d %s", rr.Code, rr.Body.String())
 				}
 			}
+		})
+	}
+}
+
+// BenchmarkPutObjectSilentHolderParallel is the silent-holder write from many
+// callers at once, each failing fast to the same silent node.
+func BenchmarkPutObjectSilentHolderParallel(b *testing.B) {
+	for _, sz := range []int{64 << 10, 1 << 20} {
+		b.Run(fmt.Sprintf("rs-2-1/%dKiB", sz>>10), func(b *testing.B) {
+			quietLogs(b)
+			g := newFailFastGate(b, 250*time.Millisecond)
+			g.start(b, 1)
+			g.start(b, 2)
+			body := bytes.Repeat([]byte("x"), sz)
+			if rr := g.put("first", body); rr.Code != http.StatusOK {
+				b.Fatalf("first put: %d %s", rr.Code, rr.Body.String())
+			}
+			var seq atomic.Uint64
+			b.SetBytes(int64(sz))
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					if rr := g.put(fmt.Sprintf("k%09d", seq.Add(1)), body); rr.Code != http.StatusOK {
+						b.Errorf("put: %d %s", rr.Code, rr.Body.String())
+						return
+					}
+				}
+			})
 		})
 	}
 }
