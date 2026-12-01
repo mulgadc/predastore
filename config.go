@@ -118,9 +118,12 @@ func hasRemoteNodes(c *Config, hostID HostID) bool {
 	})
 }
 
-// remoteBlobAddrs is the host:port a node on hostID dials for each blob node on
-// another host, built as the resolver builds its quic routes.
-func remoteBlobAddrs(c *Config, hostID HostID) []string {
+// shortIdlePeers is the host:port a gate dials for each blob node on another
+// host, built as the resolver builds its quic routes. Other roles get none.
+func shortIdlePeers(c *Config, hostID HostID, role Role) []string {
+	if role != RoleGate {
+		return nil
+	}
 	var out []string
 	for _, h := range c.Hosts {
 		if h.ID == hostID {

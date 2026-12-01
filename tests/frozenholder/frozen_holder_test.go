@@ -138,6 +138,11 @@ type relay struct {
 	sent     atomic.Int64
 	dropped  atomic.Int64
 
+	// answeredBytes counts what the holder sent. freezeAt, when above zero,
+	// freezes the relay once answeredBytes reaches it.
+	answeredBytes atomic.Int64
+	freezeAt      atomic.Int64
+
 	mu    sync.Mutex
 	ups   map[string]*net.UDPConn
 	conns map[string]struct{}
@@ -232,7 +237,11 @@ func (r *relay) upstream(client *net.UDPAddr) (*net.UDPConn, error) {
 				continue
 			}
 			r.answered.Add(1)
+			total := r.answeredBytes.Add(int64(n))
 			_, _ = r.front.WriteToUDP(buf[:n], client)
+			if at := r.freezeAt.Load(); at > 0 && total >= at {
+				r.frozen.Store(true)
+			}
 		}
 	}()
 	return up, nil
@@ -367,7 +376,10 @@ func startCluster(t testing.TB, r *relay) gate {
 		})
 	}
 
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}}
+	client := &http.Client{
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}},
+		Timeout:   2 * time.Minute,
+	}
 	return gate{base: "https://127.0.0.1:" + strconv.Itoa(gatePort), client: client}
 }
 
@@ -489,20 +501,58 @@ func TestPutDoesNotWaitOutAPooledConnectionToAFrozenHolder(t *testing.T) {
 	t.Logf("PUT after the pooled connection closed took %s", time.Since(start))
 	require.Equal(t, http.StatusOK, status, "second PUT with a frozen holder: %s", out)
 	require.Equal(t, "1", h.Get(degradedHeader), "the second PUT did not commit short of the frozen holder")
+	require.Greater(t, r.connections(), conns, "the second PUT made no dial to the frozen holder")
 
 	// After the thaw, a PUT lands a shard on the holder again.
 	r.frozen.Store(false)
-	start = time.Now()
+	thawed := time.Now()
 	for i := 0; ; i++ {
 		status, out, h := g.doHeader(t, http.MethodPut, fmt.Sprintf("thawed-%d", i), []byte("after the thaw"))
 		require.Equal(t, http.StatusOK, status, "PUT after the thaw: %s", out)
+		require.Less(t, time.Since(thawed), recoveryBound, "no PUT reached the holder within %s of the thaw", recoveryBound)
 		if h.Get(degradedHeader) == "" {
 			break
 		}
-		require.Less(t, time.Since(start), recoveryBound, "no PUT reached the holder within %s of the thaw", recoveryBound)
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Logf("a PUT wrote all shards %s after the thaw", time.Since(start))
+	t.Logf("a PUT wrote all shards %s after the thaw", time.Since(thawed))
+}
+
+// A GET that is reading a data shard from the holder when the holder freezes
+// returns the object's bytes: the read of that shard ends when the
+// connection closes, and the gate rebuilds the rest from parity.
+func TestGetReadingFromAHolderThatFreezesReturnsTheObject(t *testing.T) {
+	failures := countShardFailures(t)
+	r := newRelay(t, "127.0.0.2", "127.0.0.3")
+	g := startCluster(t, r)
+	g.warmUp(t, r, failures)
+
+	// An object of which the holder has a data shard sends about half the
+	// object back on a GET; one with only the parity shard sends nothing.
+	const size = 32 << 20
+	body := make([]byte, size)
+	_, err := rand.Read(body)
+	require.NoError(t, err)
+	key := ""
+	for i := 0; i < 8 && key == ""; i++ {
+		k := fmt.Sprintf("read-%d", i)
+		status, out := g.do(t, http.MethodPut, k, body)
+		require.Equal(t, http.StatusOK, status, "PUT %s: %s", k, out)
+		before := r.answeredBytes.Load()
+		g.requireRead(t, k, body)
+		if r.answeredBytes.Load()-before > size/4 {
+			key = k
+		}
+	}
+	require.NotEmpty(t, key, "no object had a data shard on the holder")
+
+	r.freezeAt.Store(r.answeredBytes.Load() + 1<<20)
+	start := time.Now()
+	status, got := g.do(t, http.MethodGet, key, nil)
+	t.Logf("GET whose holder froze part way through took %s", time.Since(start))
+	require.True(t, r.frozen.Load(), "the holder sent the GET less than 1 MiB, so it did not freeze during the read")
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, body, got, "GET whose holder froze part way through")
 }
 
 // A holder that stops for less than the idle timeout, with large shard writes
@@ -568,8 +618,9 @@ func BenchmarkPutObjectOverBlobLane(b *testing.B) {
 			g, body := benchCluster(b, size)
 			b.SetBytes(int64(size))
 			for i := 0; b.Loop(); i++ {
-				if status, out := g.do(b, http.MethodPut, fmt.Sprintf("bench-%d", i), body); status != http.StatusOK {
-					b.Fatalf("PUT: %d %s", status, out)
+				status, out, h := g.doHeader(b, http.MethodPut, fmt.Sprintf("bench-%d", i), body)
+				if status != http.StatusOK || h.Get(degradedHeader) != "" {
+					b.Fatalf("PUT: %d %q %s", status, h.Get(degradedHeader), out)
 				}
 			}
 		})
@@ -582,8 +633,9 @@ func BenchmarkPutObjectOverBlobLane(b *testing.B) {
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
 				key := fmt.Sprintf("bench-%d", next.Add(1))
-				if status, out := g.do(b, http.MethodPut, key, body); status != http.StatusOK {
-					b.Errorf("PUT: %d %s", status, out)
+				status, out, h := g.doHeader(b, http.MethodPut, key, body)
+				if status != http.StatusOK || h.Get(degradedHeader) != "" {
+					b.Errorf("PUT: %d %q %s", status, h.Get(degradedHeader), out)
 					return
 				}
 			}

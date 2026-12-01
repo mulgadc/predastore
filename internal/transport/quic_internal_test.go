@@ -89,4 +89,8 @@ func TestDialConfigShortensIdleOnlyForNamedPeers(t *testing.T) {
 	if cfg := (&QUICTransport{}).dialConfig(NewAddr(NetworkQUIC, "10.0.0.2:6660")); cfg.MaxIdleTimeout != 60*time.Second {
 		t.Fatalf("a transport with no option: idle %s; want 60s", cfg.MaxIdleTimeout)
 	}
+	// A listener offers 60 s, so a peer that dials with the default keeps it.
+	if cfg := listenQUICConfig(); cfg.KeepAlivePeriod != 15*time.Second || cfg.MaxIdleTimeout != 60*time.Second {
+		t.Fatalf("listener: keepalive %s, idle %s; want 15s, 60s", cfg.KeepAlivePeriod, cfg.MaxIdleTimeout)
+	}
 }
