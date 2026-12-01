@@ -42,10 +42,6 @@ type Config struct {
 	TrailingLogs       uint64
 	LeaderLeaseTimeout time.Duration
 
-	// serveTxn registers the OpMetaTxn handler. Only tests set it, so a
-	// production replica answers that opcode as unknown and appends no CommandTxn.
-	serveTxn bool
-
 	// beforeStore runs at the start of every raft log write. Only tests set
 	// it, to hold a replica's log write the way a stalled drive does.
 	beforeStore func()

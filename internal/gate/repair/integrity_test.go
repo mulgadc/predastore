@@ -258,6 +258,7 @@ func serveS3(h http.Handler, method, key string, body []byte) *httptest.Response
 	}
 	ctx := handlers.WithBucket(context.Background(), model.Bucket{Name: "bkt"})
 	ctx = handlers.WithObject(ctx, model.Object{Bucket: model.Bucket{Name: "bkt"}, Key: key})
+	ctx = handlers.WithAuthorizedBucket(ctx, &model.BucketMetadata{Name: "bkt"})
 	req := httptest.NewRequest(method, "/bkt/"+key, rd).WithContext(ctx)
 	req.ContentLength = int64(len(body))
 	rr := httptest.NewRecorder()
@@ -282,7 +283,7 @@ func newS3Fixture(t *testing.T, k, m, nodeCount int) *s3Fixture {
 	t.Helper()
 	f := &s3Fixture{c: newCluster(t, k, m, nodeCount), mc: &s3Meta{rows: map[string][]byte{}}}
 	f.nodes = startRealNodes(t, f.c.nodes)
-	epochs, err := handlers.NewEpochMinter(99)
+	epochs, err := handlers.NewEpochMinter(99, f.mc, t.TempDir())
 	require.NoError(t, err)
 	cfg := handlers.Config{
 		Region: "ap-southeast-2", DataShards: k, ParityShards: m,

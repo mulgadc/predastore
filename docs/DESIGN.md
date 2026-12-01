@@ -221,7 +221,7 @@ The contract is retired by removing the version from both sides after the featur
 |---|---|
 | Service | `ListBuckets` |
 | Buckets | `CreateBucket`, `DeleteBucket`, `HeadBucket`, `ListObjects` / `ListObjectsV2` |
-| Objects | `PutObject`, `GetObject` (incl. `Range`), `HeadObject`, `DeleteObject` |
+| Objects | `PutObject` (incl. `If-Match` and `If-None-Match: *`), `GetObject` (incl. `Range`), `HeadObject`, `DeleteObject` |
 | Multipart | `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListMultipartUploads` |
 
 S3 overloads one method and path across several operations and distinguishes them by query string, which chi cannot match on, so the split is explicit in `routes.go`: `?partNumber` selects `UploadPart` over `PutObject`, `?uploadId` selects the multipart completion and abort handlers, and `?uploads` on a bare bucket selects `ListMultipartUploads` over `ListObjects`.
@@ -245,6 +245,8 @@ The meta replicas are a plain key-value store. The table taxonomy is the gate's 
 | `objects/deleted-epoch:<hex object hash>/<16-hex-digit epoch>/<bucket>/<key>` | gob `DeletedObjectInfo` | Delete record of a failed scoped shard delete, one row for each generation. N writes these rows and reads them. N-1 does not read them |
 | `objects/deleted:<bucket>/<key>`, `objects/deleted:#<hex object hash>/<bucket>/<key>` | gob `DeletedObjectInfo` | Delete record of a failed shard delete from N-1. N-1 writes and reads only these rows. N reads them and does not write them |
 | `objects/part:<uploadID>:<part>` | gob `ObjectToShardNodes` | Placement of an in-flight multipart part |
+| `intents/<32-byte object hash><8-byte big-endian epoch>` | JSON `Intent` | The obligation of one conditional write, until every node that can hold its shards has answered. See §8, *The write intent* |
+| `epochceiling/<decimal gate node id>` | decimal milliseconds | The highest millisecond at which that gate may issue a write epoch. Only that gate writes the row, and it keeps the same value in the `epochceiling` file in its node directory. See §8, *PUT* |
 | `buckets/<name>` | gob `BucketMetadata` | Ownership, region, public flag |
 | `multipart/<uploadID>` | gob `UploadMetadata` | The upload itself |
 | `parts/<uploadID>:<part>` | gob `PartMetadata` | One uploaded part, zero-padded to 5 digits so scans sort |
@@ -297,7 +299,7 @@ Snapshots are a stream of length-prefixed frames in key order, behind a four-byt
 
 Capturing a snapshot takes a badger read transaction and returns, so it costs microseconds and does not block `Apply`; the store walk happens in `Persist`, which raft runs on its own goroutine. Restoring merge-joins the stream against the local store and writes only what differs, so a replica never passes through an empty window and an interrupted restore converges when it is re-run. Snapshot wins every comparison, which needs no policy behind it: a snapshot is a prefix of the committed log, and raft truncates any divergent suffix before `Restore` is called.
 
-Two older formats still restore, by clearing the store and rewriting it — the legacy JSON map, and an unsorted frame stream from before the marker existed — so a node upgraded on top of an old store still starts and a follower can take a snapshot from a leader on the previous version. That path clears with badger's own bulk clear only when it has decoded its first row, so a legacy snapshot that fails to decode returns an error and leaves the store as it was, and it rewrites through a `WriteBatch`, because a single transaction is capped and a metadata set that outgrew that cap used to make every snapshot permanently unrestorable, on every replica at once.
+Two older formats still restore, by clearing the store and rewriting it — the legacy JSON map, and an unsorted frame stream from before the marker existed — so a node upgraded on top of an old store still starts and a follower can take a snapshot from a leader on the previous version. That path clears with badger's own bulk clear only when it has decoded its first row, so a legacy snapshot that fails to decode before its first row returns an error and leaves the store as it was, and one that fails after it stops the replica, and it rewrites through a `WriteBatch`, because a single transaction is capped and a metadata set that outgrew that cap used to make every snapshot permanently unrestorable, on every replica at once.
 
 Commands are JSON: a type (put, delete, swap or transaction), a key and a value, all binary-safe.
 
@@ -555,9 +557,27 @@ The first save also locks in a freshly generated `storeID` before any fragment c
 
 The gate authenticates, resolves the bucket, unwraps `aws-chunked` framing if the client used it, and takes the object size from `Content-Length` or `X-Amz-Decoded-Content-Length`. A request that declares no length is rejected with `MissingContentLength`: the splitter needs the size up front, and it is what placement records.
 
-Every PUT mints a **write epoch**: 44 bits of milliseconds since 1970, 10 bits of gate node id and a 10-bit per-millisecond sequence, with zero reserved as invalid. It is stamped on every shard of the stripe and into the placement record, so the record names one generation and a shard either belongs to it or does not.
+Every PUT mints a **write epoch**: a 44-bit millisecond field, 10 bits of gate node id and a 10-bit per-millisecond sequence, with zero reserved as invalid.
+The top bit of the millisecond field, bit 63, is set in every epoch, and the other 43 bits hold the milliseconds since 1970. It is stamped on every shard of the stripe and into the placement record, so the record names one generation and a shard either belongs to it or does not.
 
 It is compared only for equality, so uniqueness is the one property the shard path needs — an epoch that repeated for a key would let a surviving shard of an older write be accepted as current. The node id is what makes that structural rather than probabilistic: two gates minting in the same millisecond cannot collide. The minter never returns a value at or below one it has already returned, so a clock that steps backwards costs sequence numbers rather than safety.
+
+**The epoch ceiling.** The minter's position is in memory, so a gate that restarts behind its clock could issue an epoch that it issued before the restart. A reused epoch lets a tombstone reclaim or an aborted intent remove a later write. The minter therefore keeps a ceiling: the highest millisecond at which it may issue an epoch without a further write.
+The ceiling is a row in the `epochceiling` table, keyed by the gate node id, and a file, `epochceiling`, in the gate's node directory under the host's `data_dir`.
+The row survives a gate host rebuilt with an empty disk. The file survives a restore of meta, which lowers the row.
+A host that runs a gate must have a `data_dir`, and `predastore.Run` refuses one that does not.
+
+Before the minter issues an epoch above the ceiling, it raises the ceiling to that millisecond plus a window of 5 s.
+It first writes the new ceiling to a temporary file, syncs it, renames it over `epochceiling` and syncs the directory. The file is never lowered.
+It then sends a `CommandTxn` that checks that the row holds the value that the minter last read or wrote, and it issues the epoch only after the transaction applies. Every epoch that a gate has issued is thus at or below its stored ceiling and at or below its file.
+
+- **Epoch space.** A minter of an earlier release wrote the millisecond field as a plain Unix millisecond, and it could run ahead of the clock after a clock step with no record of how far. A Unix millisecond needs 43 bits until the year 2248, so no earlier epoch has bit 63 set, whatever its node id. Every epoch of this release differs from, and orders above, every earlier epoch, so the minter reads no earlier rows. `EpochTime` clears the bit before it reports `LastModified`, and the minter refuses a clock at or past 2^43 ms.
+- **Start.** The gate reads the file when it is built. A file that exists and cannot be read or parsed stops the gate. The first epoch after a start reads the row with `LeaderGet`, and its millisecond is the largest of the clock, the row plus one and the file plus one. A gate with no row and no file starts at the clock.
+- **Failure.** A refused or unknown reservation, a failed read of the row or a file that cannot be written issues no epoch. `PutObject`, `CopyObject`, `UploadPart`, `UploadPartCopy`, `CompleteMultipartUpload` and the delete marker of `DeleteObject` then answer `503 SlowDown` and write nothing. `DeleteObjects` answers `200` with a `SlowDown` error entry for each key whose marker could not reserve. The delete marker of a Suspended or Enabled bucket takes its epoch before it removes the null version or writes any row. The next call reads the row again.
+- **Mismatch.** The row moved, which an unknown outcome of the gate's own transaction explains. The minter adopts the larger of the stored ceiling and its own, and tries once more.
+- **Rate and lead.** A gate that writes continuously sends one reservation each 5 s. Each restart before the clock reaches the ceiling can add up to 5,001 ms of lead over the clock, and `LastModified` shows that lead until the clock catches up.
+- **Logging.** The minter logs, at `info`, every ceiling that it reserves and every ceiling that it adopts from a read of the row or from a mismatch, before it issues an epoch under that ceiling. The log has no rate limit, and the rate of reservations bounds it.
+- **Recovery.** A restore of a meta backup lowers every row. A gate restarted on the restored copy with its file starts above every epoch it issued, with no step from the operator. The logs are for diagnosis only. A gate whose file is lost on a restored meta copy has no verified bound.
 
 The milliseconds are the object's `LastModified` on every surface that serves one, which is why the record spends its eight bytes here rather than on entropy plus a separate modification time. A version 1 record's epoch is random and carries no time; those objects report the zero date, and always will.
 
@@ -587,6 +607,118 @@ If any node reported nearfull pressure, the response also carries `X-Predastore-
 
 **Ordering matters.** Shards are durable before metadata. A crash between the two leaves shards nothing points at (reclaimed by compaction only once something tombstones them — see §15); a crash the other way round would leave metadata pointing at data that was never written.
 
+### Conditional writes
+
+A `PutObject` with `If-Match` or `If-None-Match` goes to `conditionalWrite` (`internal/gate/handlers/conditional_write.go`) after the handler's own validation.
+The gate evaluates `If-Match` with an ETag list, `*` included, and `If-None-Match: *`.
+It answers `501 NotImplemented` before it reads the body when `If-None-Match` has a value other than `*`, when `If-Match` is empty, and when one request has both headers.
+It also answers `501` before it reads the body when `[reaper] enabled = false`, because no gate then settles the write intent that the write needs.
+
+The unconditional order above publishes the shards before the record, so a write that a condition refuses would already have replaced the live generation.
+A conditional write uses a different order:
+
+1. **Early check.** The gate reads the bucket's versioning row and the rows that define the current object with `LeaderGet`, and evaluates the condition.
+   It does not use the versioning cache of the object paths, because a stale status selects the wrong rows.
+   A failed condition answers `412 PreconditionFailed`, or `404 NoSuchKey` for `If-Match` on an absent key, and writes nothing.
+   This check only prevents a wasted upload, and the transaction in step 4 decides the result.
+   Only a condition that holds reserves a write epoch, so a failed condition never answers `503 SlowDown` and never raises the ceiling.
+2. **Open the streams.** The gate opens a held put to every owner and waits for each `Registered` envelope before it sends a body byte.
+   A node that sends no `Registered` gets no body.
+   When fewer than `K` owners register, the gate answers before it writes an intent, with `501` when nodes without held writes cause the shortfall and the usual write error otherwise.
+3. **Intent and held prepare.** The gate writes a `pending` intent with an ordinary `Put`, then streams the body.
+   Only a shard that answers `Holding` counts toward the floor of `K`.
+   Below the floor, the gate aborts every candidate and answers as in step 2.
+4. **Transaction.** The gate sends one `CommandTxn` (`OpMetaTxn`) to the leader.
+   It checks the rows the gate evaluated and that the intent is still `pending`, and it writes the placement record, the listing key, the version index row on an Enabled bucket, and the intent as `committed`.
+5. **Commit.** After the transaction applies, the gate commits the shards on every candidate and releases the generation that the write displaced.
+   The response is `200` only when `K` shards are committed at the write's epoch on their owners.
+   A commit on the handoff node does not count toward the floor, because restart recovery cannot restore a handoff shard.
+
+The transaction checks the bucket's versioning row as the gate read it and the bytes of every row that defines the current object, so it applies only to the state that the condition was evaluated against.
+
+| Bucket | Checks | Writes |
+| --- | --- | --- |
+| Never versioned | the placement row at the object hash | the placement row at the object hash; the listing key; the intent |
+| Suspended | the listing key; the placement row it names; the placement row at the object hash | the placement row at the object hash; the listing key; the intent |
+| Enabled | the listing key; the placement row it names; no placement row at the new version hash | the placement row at the version hash; the version index row; the listing key; the intent |
+
+On a versioned bucket, an absent listing key means that no current object exists, whether a delete marker hides the key or the key was never written.
+An Enabled write releases no generation, because the version that it follows is a different shard set and stays live.
+A zero-byte object stores no shards, so it writes no intent and the transaction checks only the object rows.
+
+The meta answer decides what the gate does next:
+
+- **Applied:** commit and release as in step 5.
+  When the transaction applied but fewer than `K` shard commits succeed, the answer is `500`.
+  The object stays readable, because a read commits the held shards that its record names, and the reaper commits the rest.
+- **Mismatch on the object rows or the versioning row:** the gate reads the versioning row and the current object again and evaluates the condition again.
+  A failed condition aborts the write and answers `412` or `404`.
+  A condition that still holds under a changed versioning status aborts the write and answers `409 ConditionalRequestConflict`, because its shards are addressed for the old status.
+  A condition that still holds otherwise means that another write left the same ETag, and the gate sends a new transaction against the new rows.
+  After three mismatches it aborts and answers `409 ConditionalRequestConflict`.
+- **Mismatch on the intent:** the reaper fenced the write, so the write can never publish.
+  The gate aborts the shards and answers `500`.
+- **Refused:** the leader refused the request before a proposal.
+  The gate aborts and answers `503 SlowDown`.
+- **Unknown:** the gate never sends the write again.
+  It sends a fence transaction that checks `pending` and writes `aborted`.
+  When the fence applies, the gate aborts the shards and answers `500`.
+  When the fence finds the intent `committed`, the write applied, and the gate continues as for an applied write.
+  When the fence outcome is also unknown, the gate answers `500` and the reaper settles the intent.
+
+`If-None-Match: *` never sends a second transaction.
+After a mismatch, an object that now exists answers `412`.
+No object means that a create and a delete ran during the write, and the answer is `409 ConditionalRequestConflict`.
+A key that is absent at the early check and at the commit answers `200`, even when a create and a delete ran between the two.
+
+### The write intent
+
+The intent is the durable obligation of one conditional write.
+Its row is in the `intents` table, keyed by the object hash and the write epoch, so two writers of one key never share a row.
+The value is JSON with a format number, and it holds:
+
+- the state, `pending`, `committed` or `aborted`;
+- the bucket, the key and the version ID;
+- the owner node of each shard index, and the handoff node;
+- the epoch and nodes of the generation to release after the commit, or nothing;
+- the creation time.
+
+The gate writes the intent before the first body byte moves.
+So a crash at any later point leaves a row that names every node that can hold a shard of the write.
+Only a `CommandTxn` that checks `pending` changes the state, and raft orders the write's own transaction and a fence, so exactly one of `committed` and `aborted` applies.
+
+The gate or the reaper deletes the row only when every candidate position has answered.
+A commit answers by publishing the shard, by reporting that a newer generation overtook it, or by reporting that nothing was prepared at that epoch.
+An abort answers when it succeeds and reports that no held writer for the epoch is still open.
+A release answers when it succeeds.
+An unreachable node or a writer that is still open keeps the row for the reaper.
+
+### The intent pass
+
+The reaper runs an intent pass on every gate, a gate on a host without a blob node included.
+On a gate with a local blob node, the intent pass runs after the tombstone pass.
+The intent pass reaches the blob nodes over RPC, so it does not need a local blob node.
+It pages the `intents` table with `ScanFrom` and measures each row against one clock reading that it takes at the start of the pass.
+
+| State | Action |
+| --- | --- |
+| `pending`, younger than `intent_max_age_seconds` | none, because a live writer can still own it |
+| `pending`, older | send the fence transaction, then continue in the state that the fence reports |
+| `committed` | commit the shards on every candidate, then release the displaced generation |
+| `aborted` | abort the shards on every candidate |
+
+The reaper never aborts the shards of a `committed` intent and never commits the shards of an `aborted` one, because only the fence's answer decides a `pending` row.
+A fenced writer that is slow but still alive fails its transaction on the `pending` check, so the result is a failed request and the previous object stays current.
+A row that does not decode stays, so the reaper never settles a row from a later format by a guess.
+The pass deletes a row by the cleanup rule above.
+
+### New-key read roll-forward
+
+A get that names an epoch, at a position with no live row, tries `Commit` at that epoch and then reads it.
+A reader names only an epoch that a placement record names, so it commits only what the writer of that record would commit.
+A refused write's epoch is in no record, so a read never commits it.
+So a conditional object is readable at the floor as soon as its record is visible, before the writer commits its shards and after the writer stops.
+
 ## GET
 
 <p align="center">
@@ -611,7 +743,7 @@ The record names the nodes and the epoch.
 The prefix does not start with `deleted:`, so a reaper from before this prefix never reads the record.
 An object written before epochs has `WriteEpoch` zero, and its shards are deleted at epoch zero, which matches only rows from before epochs.
 
-The tombstone reaper sweeps the `deleted-epoch:` records and the `deleted:` records.
+The tombstone reaper runs on every gate that has a local blob node and sweeps the `deleted-epoch:` records and the `deleted:` records.
 The release before the `deleted-epoch:` prefix writes a `deleted:` record only after a failed shard fan-out, so a `deleted:` record still owes its shards.
 For each record, the reaper reads the live placement at the record's hash with `LeaderGet`.
 When the leader cannot answer, the reaper keeps the record for a later pass, because a lagging follower can name an older epoch.
@@ -746,6 +878,7 @@ Standalone operators must install the cluster CA into the host trust store befor
 - **Config-defined accounts** in `[[auth]]` are trusted service accounts: the policy table is only consulted for IAM accounts. Each must carry an `account_id`, so buckets it creates land with a real owner.
 - **IAM via NATS JetStream KV**, when `[iam]` is configured: access keys, users, roles and policies are read from KV buckets and layered over the config accounts through a chain provider. Predastore serves S3 over HTTP and does not subscribe to any NATS request topic; KV is the only thing NATS is used for.
 - **Bucket ownership** is checked cross-account after policy evaluation.
+- **`If-Match` writes** need `s3:GetObject` on the destination as well as `s3:PutObject`, as on AWS, because the answer reveals the current ETag. The check runs on the routed `PutObject` only, under identity and endpoint policy, before any condition is evaluated, and a caller without it gets `403 AccessDenied` whether the key exists or not. `If-None-Match` needs only `s3:PutObject`.
 - **Copy sources** are authorized as reads: `CopyObject` and `UploadPartCopy` need `s3:GetObject` on the source, or `s3:GetObjectVersion` when it names a version, under identity policy, the source bucket's ownership and any endpoint policy, as on AWS.
 - **Multipart operations** carry their own actions where AWS names one: `s3:ListMultipartUploadParts`, `s3:AbortMultipartUpload` and `s3:ListBucketMultipartUploads`.
 - **Public buckets** short-circuit authentication for GET and HEAD only; everything else still requires a signature, and listing buckets is never public.
@@ -772,7 +905,8 @@ parity = 1
 # stream_range_reads = false    # off; true reads both pieces of a short ranged GET across a block at once
 
 # [repair]                      # restore shards held at a stale generation; see §9
-# enabled          = true       # on wherever the host runs a blob node
+# enabled          = true       # intents on every gate, tombstones where a blob node runs;
+                                # off makes conditional PutObject answer 501
 # workers          = 0          # concurrent rebuilds; zero derives one from the CPU count, capped at 8
 # page_size        = 0          # placement records per scan request; zero defaults to 512
 # interval_seconds = 0          # gap between passes; zero defaults to 300
@@ -782,6 +916,13 @@ parity = 1
 # max_bytes_per_sec = 0         # routine-pass copy cap; zero defaults to 64 MiB/s
 # yield_latency_ms  = 0         # foreground latency a routine pass yields to; zero is off
 # max_yield_seconds = 0         # most one pass yields; zero defaults to 60
+
+# [reaper]                      # settle failed deletes and conditional writes; see §8
+# enabled          = true       # on wherever the host runs a blob node
+# workers          = 0          # concurrent reclaims; zero derives one from the CPU count, capped at 8
+# page_size        = 0          # rows per scan request; zero defaults to 512
+# interval_seconds = 0          # gap between passes; zero defaults to 300
+# intent_max_age_seconds = 0    # age before a pending write intent is fenced; zero defaults to 3600
 
 # [meta]                        # raft log retention on the metadata plane
 # snapshot_interval_seconds = 0 # zero defaults to 120
@@ -868,7 +1009,7 @@ None of that runs on the request path. A background sampler re-runs every check 
 
 ## What validation rejects
 
-Version mismatch, missing region, an erasure code that is absent or invalid, `parity = 0` at any width but 1, `data + parity` exceeding the blob node count, duplicate host or node ids, an unknown role, a missing or duplicated port within a host, an `admin_port` that is out of range or already a node's, an `endpoint_port` off a gate, out of range, already a port on its host, or without the host's `tls_ca`, a port on a host or node address, a wildcard `addr`, a relative path anywhere, a `data_dir` on a gate, a `bind_addr` on anything but a gate, two gates on one host, two nodes deriving the same data directory, and two nodes at the same address. A malformed bucket name is dropped with a warning rather than being fatal, since the rest of the config is still serviceable.
+Version mismatch, missing region, an erasure code that is absent or invalid, `parity = 0` at any width but 1, `data + parity` exceeding the blob node count, duplicate host or node ids, an unknown role, a missing or duplicated port within a host, an `admin_port` that is out of range or already a node's, an `endpoint_port` off a gate, out of range, already a port on its host, or without the host's `tls_ca`, a port on a host or node address, a wildcard `addr`, a relative path anywhere, a `data_dir` on a gate, a `bind_addr` on anything but a gate, two gates on one host, two nodes deriving the same data directory, and two nodes at the same address. At start, `predastore.Run` also refuses a host with no `data_dir`, after the flags are merged, when it runs a gate or a node that names no directory of its own. A malformed bucket name is dropped with a warning rather than being fatal, since the rest of the config is still serviceable.
 
 ## Dev profiles
 

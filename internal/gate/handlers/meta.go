@@ -29,6 +29,8 @@ type MetaClient interface {
 	Scan(ctx context.Context, prefix string, limit int) ([]meta.Item, error)
 	// ScanFrom is Scan starting strictly after the stored key after.
 	ScanFrom(ctx context.Context, prefix, after string, limit int) ([]meta.Item, error)
+	// Txn applies writes only if every check holds, sent at most once.
+	Txn(ctx context.Context, checks []meta.TxnCheck, writes []meta.TxnWrite) (meta.TxnOutcome, []meta.TxnValue, error)
 }
 
 var _ MetaClient = (*meta.Client)(nil)

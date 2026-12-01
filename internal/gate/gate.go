@@ -79,9 +79,9 @@ type RepairConfig struct {
 	Interval time.Duration
 }
 
-// ReaperConfig tunes the background sweep that reclaims the shards a delete
-// leaves tombstoned. It is on by default: a delete no longer removes its
-// shards inline, so without this sweep they are never reclaimed at all.
+// ReaperConfig tunes the sweep that settles conditional write intents on every
+// gate and reclaims tombstoned shards on a gate with a local blob node. With
+// it disabled, conditional PutObject answers 501.
 type ReaperConfig struct {
 	Enabled bool
 
@@ -91,6 +91,10 @@ type ReaperConfig struct {
 	Workers  int
 	PageSize int
 	Interval time.Duration
+
+	// IntentMaxAge is how old a pending write intent must be before the
+	// sweep fences it. Zero takes the reaper package's default.
+	IntentMaxAge time.Duration
 }
 
 // Config is everything one S3 gate runs on: its slice of the product
@@ -103,6 +107,10 @@ type Config struct {
 	// NodeID is this gate's own node id. It goes into every write epoch, which
 	// is what keeps two gates minting in the same millisecond apart.
 	NodeID config.NodeID
+
+	// EpochDir is the gate's node directory, which holds its epoch ceiling
+	// file. Required.
+	EpochDir string
 
 	RS RS
 
@@ -186,5 +194,6 @@ func (s3 *Config) handlerConfig() handlers.Config {
 		HintedHandoff:    s3.RS.HintedHandoff,
 		StreamRangeReads: s3.RS.StreamRangeReads,
 		Buckets:          s3.Buckets,
+		NoIntentPass:     !s3.Reaper.Enabled,
 	}
 }

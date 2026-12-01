@@ -172,3 +172,18 @@ func TestStoreThatFailsToOpenEndsTheHost(t *testing.T) {
 	require.Contains(t, err.Error(), "blob node 4")
 	require.Contains(t, err.Error(), dirs[4])
 }
+
+// A gate keeps its epoch ceiling file under the host's data root, so a host
+// whose other nodes all name their own drives still needs that root.
+func TestAGateOnAHostWithNoDataDirIsRefused(t *testing.T) {
+	cfg, dirs := dirHost(t)
+	cfg.Hosts[0].DataDir = ""
+
+	err := runUntilFailure(t, cfg)
+	require.ErrorContains(t, err, "host 1 has no data directory")
+	for id, dir := range dirs {
+		entries, rerr := os.ReadDir(dir)
+		require.NoError(t, rerr)
+		require.Empty(t, entries, "node %d wrote to %s before the host refused to start", id, dir)
+	}
+}

@@ -245,7 +245,7 @@ func newHandoffFixture(data, parity, spare int, down ...config.NodeID) handoffFi
 
 // write mirrors the handler sequence: place, prepare, publish the record, commit.
 func (f handoffFixture) write(ctx context.Context, objectHash [32]byte, body []byte) (ObjectToShardNodes, writeResult, error) {
-	place, err := placeShards(f.ring, f.cfg, objectHash, int64(len(body)))
+	place, err := placeShards(context.Background(), f.ring, f.cfg, objectHash, int64(len(body)))
 	if err != nil {
 		return place, writeResult{}, err
 	}

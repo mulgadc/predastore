@@ -124,9 +124,9 @@ func CompleteMultipartUpload(mc MetaClient, bc BlobClient, ring *placement.Ring,
 		}
 		objectHash := target.hash
 
-		place, err := placeShards(ring, cfg, objectHash, finalSize)
+		place, err := placeShards(ctx, ring, cfg, objectHash, finalSize)
 		if err != nil {
-			HandleError(w, r, model.NewS3Error(model.ErrInternalError, "Failed to get shard placement", 500))
+			HandleError(w, r, epochError(err, "Failed to get shard placement"))
 			return
 		}
 

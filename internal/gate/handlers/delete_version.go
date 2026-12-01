@@ -40,14 +40,21 @@ func deleteObjectVersion(
 	// not the record of a deletion. A suspended bucket's marker takes the null
 	// id, replacing any null version, which is S3's rule and the reason a
 	// suspended delete can destroy data where an enabled one cannot.
+	// The marker's epoch comes first: a reservation that fails then leaves
+	// the null version, the listing and every version as they were.
 	switch status {
-	case VersioningEnabled:
-		return appendDeleteMarker(ctx, mc, cfg, bucket, key, "")
-	case VersioningSuspended:
+	case VersioningEnabled, VersioningSuspended:
+		epoch, err := cfg.Epochs.Next(ctx)
+		if err != nil {
+			return deleteOutcome{}, epochError(err, err.Error())
+		}
+		if status == VersioningEnabled {
+			return appendDeleteMarker(ctx, mc, bucket, key, "", epoch)
+		}
 		if err := deleteStoredVersion(ctx, mc, bc, bucket, key, model.ObjectHash(bucket, key)); err != nil && !isNoSuchKey(err) {
 			return deleteOutcome{}, err
 		}
-		return appendDeleteMarker(ctx, mc, cfg, bucket, key, nullVersionID)
+		return appendDeleteMarker(ctx, mc, bucket, key, nullVersionID, epoch)
 	default:
 		return deleteOutcome{}, deleteStoredObject(ctx, mc, bc, bucket, key)
 	}
@@ -55,7 +62,7 @@ func deleteObjectVersion(
 
 // appendDeleteMarker hides a key behind a new delete marker.
 //
-// The marker takes an epoch from the same minter an object write uses, because
+// The marker's epoch comes from the same minter an object write uses, because
 // it is ordered against those writes: a marker dated any other way could sort
 // behind a version written in the same millisecond, and the key would read as
 // present when the last thing that happened to it was a delete.
@@ -63,18 +70,13 @@ func deleteObjectVersion(
 // The marker is indexed before the listing key is dropped. The other order
 // leaves a window in which the key is gone from ListObjects and nothing records
 // why, which reads as data loss rather than as a delete.
-func appendDeleteMarker(ctx context.Context, mc MetaClient, cfg Config, bucket, key, versionID string) (deleteOutcome, error) {
+func appendDeleteMarker(ctx context.Context, mc MetaClient, bucket, key, versionID string, epoch uint64) (deleteOutcome, error) {
 	if versionID == "" {
 		minted, err := mintVersionID()
 		if err != nil {
 			return deleteOutcome{}, model.NewS3Error(model.ErrInternalError, err.Error(), 500)
 		}
 		versionID = minted
-	}
-
-	epoch, err := cfg.Epochs.Next()
-	if err != nil {
-		return deleteOutcome{}, model.NewS3Error(model.ErrInternalError, err.Error(), 500)
 	}
 
 	rec := VersionRecord{

@@ -44,10 +44,12 @@ func newHandlerFixtureRS(dataShards, parityShards int, buckets ...string) handle
 	}
 }
 
-// objectCtx attaches the resolved bucket and object the way resolveObject
-// would, so a handler can be called directly without routing through chi.
+// objectCtx attaches the resolved bucket and object, and the record the
+// ownership check passed, the way the router and auth middleware would, so a
+// handler can be called directly without routing through chi.
 func objectCtx(bucket, key string) context.Context {
 	ctx := WithBucket(context.Background(), model.Bucket{Name: bucket})
+	ctx = WithAuthorizedBucket(ctx, &model.BucketMetadata{Name: bucket})
 	return WithObject(ctx, model.Object{Bucket: model.Bucket{Name: bucket}, Key: key})
 }
 

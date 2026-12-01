@@ -19,6 +19,7 @@ import (
 	"github.com/mulgadc/predastore/internal/gate/auth"
 	"github.com/mulgadc/predastore/internal/gate/chunked"
 	"github.com/mulgadc/predastore/internal/gate/handlers"
+	"github.com/mulgadc/predastore/internal/gate/model"
 	"github.com/mulgadc/predastore/internal/transport"
 )
 
@@ -370,6 +371,7 @@ func (s *Server) sigV4AuthMiddleware(next http.Handler) http.Handler {
 		// bucket (?policy, ?acl, ?versioning, ...) is NOT CreateBucket and must
 		// stay subject to the cross-account check.
 		isCreateBucket := method == http.MethodPut && bucket != "" && key == "" && r.URL.RawQuery == ""
+		var authorizedBucket *model.BucketMetadata
 		if bucket != "" && !isCreateBucket {
 			meta, err := handlers.ResolveBucketMetadata(r.Context(), s.cfg.Meta, s.handlerCfg, bucket)
 			if err != nil {
@@ -399,9 +401,13 @@ func (s *Server) sigV4AuthMiddleware(next http.Handler) http.Handler {
 				!s.accountActive(w, r, meta.AccountID, true) {
 				return
 			}
+			authorizedBucket = meta
 		}
 
 		if key != "" && !s.copySourceReadable(w, r, credResult, endpoint, keys) {
+			return
+		}
+		if key != "" && !ifMatchReadable(w, r, credResult, endpoint, keys, bucket, key) {
 			return
 		}
 
@@ -410,6 +416,7 @@ func (s *Server) sigV4AuthMiddleware(next http.Handler) http.Handler {
 		ctx = context.WithValue(ctx, auth.ContextKeyServiceAccount, credResult.SkipPolicyCheck)
 		ctx = handlers.WithSignedPayload(ctx, signedPayload(verified))
 		ctx = handlers.WithObjectAuthorizer(ctx, authorize)
+		ctx = handlers.WithAuthorizedBucket(ctx, authorizedBucket)
 		// The transaction span opens before authentication, so the account it
 		// resolved to can only be named here. One cluster serves many accounts
 		// and S3 is where a tenant's data lives, so an unattributed request is
@@ -466,6 +473,29 @@ func (s *Server) copySourceReadable(w http.ResponseWriter, r *http.Request, cred
 	}
 	return cred.SkipPolicyCheck || meta.AccountID == "" || meta.AccountID == cred.AccountID ||
 		s.accountActive(w, r, meta.AccountID, true)
+}
+
+// ifMatchReadable authorizes the read an If-Match PutObject reveals, as AWS
+// does: s3:GetObject on the destination, under identity and endpoint policy.
+// It runs before the handler, so a refusal shows nothing of the key.
+func ifMatchReadable(w http.ResponseWriter, r *http.Request, cred *auth.CredentialResult,
+	endpoint endpointIdentity, keys iampolicy.ConditionKeys, bucket, key string) bool {
+	if !needsIfMatchRead(r) {
+		return true
+	}
+	const action = "s3:GetObject"
+	resource := s3Resource(bucket, key)
+	if !cred.SkipPolicyCheck && iampolicy.EvaluateWithKeys(action, resource, cred.PolicyDocuments, keys) != iampolicy.Allow {
+		slog.DebugContext(r.Context(), "S3 If-Match read denied by policy",
+			"action", action, "resource", resource, "accountID", cred.AccountID)
+		handlers.WriteS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied")
+		return false
+	}
+	if !endpoint.permits(r.Context(), action, resource, keys) {
+		handlers.WriteS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied")
+		return false
+	}
+	return true
 }
 
 // restoreTransferEncoding puts back the Transfer-Encoding header net/http moves

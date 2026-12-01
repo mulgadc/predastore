@@ -86,11 +86,11 @@ func Run(ctx context.Context, opts Options) error {
 	if len(host.Nodes) == 0 {
 		return fmt.Errorf("host %d runs no nodes", opts.HostID)
 	}
-	// A node that names no directory of its own derives one under the host
-	// root, and an empty root derives a relative path under whatever directory
-	// the process was started in.
+	// A node that names no directory of its own, a gate always, derives one
+	// under the host root, and an empty root would derive a relative path
+	// under whatever directory the process was started in.
 	if host.DataDir == "" && slices.ContainsFunc(host.Nodes, func(n NodeConfig) bool {
-		return n.Role != RoleGate && n.DataDir == ""
+		return n.Role == RoleGate || n.DataDir == ""
 	}) {
 		return fmt.Errorf("host %d has no data directory", opts.HostID)
 	}
@@ -211,9 +211,6 @@ func retireShardPlacement(ctx context.Context, client *meta.Client, placement st
 func checkDataDirs(host HostConfig) error {
 	var errs []error
 	for _, n := range host.Nodes {
-		if n.Role == RoleGate {
-			continue
-		}
 		dir := config.NodeDataDir(host, n)
 		if err := probeWritable(dir); err != nil {
 			errs = append(errs, fmt.Errorf("%s node %d data directory %s is not writable by uid %d: %w",

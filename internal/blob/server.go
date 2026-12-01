@@ -55,6 +55,15 @@ type recoveredPrepareStore interface {
 
 var _ recoveredPrepareStore = (*engine.Store)(nil)
 
+// recoveredSettleStore settles a shard that a restart moved aside before its
+// writer committed or aborted it.
+type recoveredSettleStore interface {
+	CommitRecovered(ctx context.Context, key [32]byte, index uint32, epoch uint64) (bool, error)
+	AbortRecovered(ctx context.Context, key [32]byte, index uint32, epoch uint64) error
+}
+
+var _ recoveredSettleStore = (*engine.Store)(nil)
+
 var _ Store = (*engine.Store)(nil)
 
 // Config is everything one blob node runs on. The listeners arrive already
@@ -414,7 +423,13 @@ func (s *Server) handleCommit(ctx context.Context, h Request, stream transport.S
 	if h.Epoch == 0 {
 		return respond(stream, &Response{Err: "no write epoch specified"})
 	}
-	published, err := s.store.Commit(h.Key, h.Index, h.Epoch)
+	commit := s.store.Commit
+	if store, ok := s.store.(recoveredSettleStore); ok {
+		commit = func(key [32]byte, index uint32, epoch uint64) (bool, error) {
+			return store.CommitRecovered(ctx, key, index, epoch)
+		}
+	}
+	published, err := commit(h.Key, h.Index, h.Epoch)
 	if err != nil {
 		if errors.Is(err, engine.ErrNotPrepared) {
 			return respond(stream, &Response{Err: ErrCodeNotPrepared})
@@ -444,7 +459,13 @@ func (s *Server) handleAbort(ctx context.Context, h Request, stream transport.St
 	} else if open {
 		return respond(stream, &Response{Epoch: h.Epoch, Open: true})
 	}
-	if err := s.store.Abort(h.Key, h.Index, h.Epoch); err != nil {
+	abort := s.store.Abort
+	if store, ok := s.store.(recoveredSettleStore); ok {
+		abort = func(key [32]byte, index uint32, epoch uint64) error {
+			return store.AbortRecovered(ctx, key, index, epoch)
+		}
+	}
+	if err := abort(h.Key, h.Index, h.Epoch); err != nil {
 		return respond(stream, &Response{Err: fmt.Sprintf("abort: %v", err)})
 	}
 	return respond(stream, &Response{Epoch: h.Epoch})
@@ -595,6 +616,7 @@ func (s *Server) lookupRecovered(ctx context.Context, h Request, cause error) (e
 // shards and its own record has not landed yet, or never will. That generation
 // was demoted rather than destroyed, so it is served from the retained
 // namespace. Refusing it would fail a read of the version the cluster agreed on.
+// If its writer has not committed it yet, the get commits it into that namespace.
 //
 // It takes ownership of the reader it is given: on every path that reader is
 // closed and the caller keeps only what comes back.
@@ -606,6 +628,9 @@ func (s *Server) resolveEpoch(h Request, stale engine.Reader) (engine.Reader, er
 
 	if h.Epoch < held {
 		reader, err := s.store.LookupAt(h.Key, h.Index, h.Epoch)
+		if errors.Is(err, engine.ErrKeyNotFound) {
+			reader, err = s.commitOvertaken(h, err)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -627,6 +652,25 @@ func (s *Server) resolveEpoch(h Request, stale engine.Reader) (engine.Reader, er
 		return nil, err
 	}
 	slog.Info("completed a shard commit abandoned by its writer",
+		"node", s.cfg.NodeID, "index", h.Index, "epoch", fmt.Sprintf("%016x", h.Epoch))
+	return reader, nil
+}
+
+// commitOvertaken completes a record's generation still prepared under a newer
+// live row: the record is authoritative, so the commit retains it. With nothing
+// prepared at that epoch, notFound is returned and nothing is committed.
+func (s *Server) commitOvertaken(h Request, notFound error) (engine.Reader, error) {
+	if _, err := s.store.Commit(h.Key, h.Index, h.Epoch); err != nil {
+		if errors.Is(err, engine.ErrNotPrepared) {
+			return nil, notFound
+		}
+		return nil, err
+	}
+	reader, err := s.store.LookupAt(h.Key, h.Index, h.Epoch)
+	if err != nil {
+		return nil, err
+	}
+	slog.Info("completed the commit of a shard a newer write overtook",
 		"node", s.cfg.NodeID, "index", h.Index, "epoch", fmt.Sprintf("%016x", h.Epoch))
 	return reader, nil
 }

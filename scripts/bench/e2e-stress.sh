@@ -24,7 +24,8 @@
 #                      "concurrent-put", "torn-overwrite", "stale-shard",
 #                      "object-sizes", "acked-readback", "freeze", or
 #                      "partial-put" — a client that stops sending mid-body.
-#                      Unset runs them all.
+#                      Unset runs them all except "upgrade" and
+#                      "conditional", which run only when named.
 #   STRESS_CONFIG      Profile to run (default: 4host)
 #   STRESS_HOST        "follower" (default), "leader", or an explicit host id.
 #                      The role is resolved against the running cluster, since
@@ -65,6 +66,22 @@
 #   STRESS_SIZE_KEYS   Keys written per size (default: 16). Placement follows
 #                      the object hash, so this is how many placements each
 #                      size is exercised over rather than repetition.
+#   STRESS_UPGRADE_FROM
+#                      Tag the upgrade scenario starts the cluster on
+#                      (default: v1.26.0). It must be in the local clone.
+#   STRESS_UPGRADE_DEADLINE
+#                      Seconds allowed for the reaper to reclaim the legacy
+#                      tombstone after the upgrade (default: 120)
+#   STRESS_UPGRADE_KEYS, STRESS_UPGRADE_VERSIONS
+#                      Objects on the unversioned bucket and versions of one
+#                      key on the versioned bucket (defaults: 4 and 3)
+#   STRESS_COND_PACE   Seconds each paced body of a conditional crash round
+#                      takes, under half the 20s intent age (default: 6)
+#   STRESS_COND_SETTLE Seconds allowed for the intent table to empty
+#                      (default: 180)
+#   STRESS_COND_CAS_KEYS, STRESS_COND_CAS_ATTEMPTS
+#                      Compare-and-swap keys on each bucket, and attempts each
+#                      of their four writers makes (defaults: 2 and 6)
 #   STRESS_WORK_ROOT   Where the cluster work directory is created. Defaults to
 #                      TMPDIR, except when large-object is in the run: TMPDIR is
 #                      often tmpfs, which is RAM-backed, so it would both cap
@@ -102,7 +119,7 @@ SCENARIO="${STRESS_SCENARIO:-all}"
 case "$SCENARIO" in
     all|freeze|partial-put|torn-overwrite|stale-shard|repair|handoff|large-object|multipart-upload) ;;
     last-modified|concurrent-put|object-sizes|retained-reclaim|acked-readback) ;;
-    node-rejoin|node-resync|node-rebuild) ;;
+    node-rejoin|node-resync|node-rebuild|upgrade|conditional) ;;
     *) echo "unknown STRESS_SCENARIO: $SCENARIO" >&2; exit 1 ;;
 esac
 
@@ -1208,6 +1225,1445 @@ for node_scenario in node-rejoin node-resync node-rebuild; do
         fi
     fi
 done
+
+# --- Scenario: upgrade ---
+#
+# Stop every node on an earlier release, start them all on this build, and
+# check the old data and a legacy delete tombstone survive it. Not in "all":
+# it builds the earlier release from its tag, which a shallow clone lacks.
+
+UPGRADE_FROM="${STRESS_UPGRADE_FROM:-v1.26.0}"
+UPGRADE_DEADLINE="${STRESS_UPGRADE_DEADLINE:-120}"
+UPGRADE_VERSIONS="${STRESS_UPGRADE_VERSIONS:-3}"
+UPGRADE_KEYS="${STRESS_UPGRADE_KEYS:-4}"
+UPGRADE_CLUSTER="${CONFIG_NAME}-upgrade"
+UPGRADE_CONFIG="$PREDA_CONFIG_DIR/$UPGRADE_CLUSTER.toml"
+UPGRADE_PLAIN="stress-upgrade-plain"
+UPGRADE_VERSIONED="stress-upgrade-versioned"
+UPGRADE_ACKED="$WORK_DIR/upgrade-acked.txt"
+UPGRADE_FAILURES=0
+UPGRADE_CASES=0
+COND_FAILURES=0
+COND_CASES=0
+
+upgrade_check() {
+    local ok="$1" message="$2"
+    UPGRADE_CASES=$(( UPGRADE_CASES + 1 ))
+    if [ "$ok" = true ]; then
+        log "upgrade: pass, $message"
+    else
+        log "upgrade: FAIL $message"
+        UPGRADE_FAILURES=$(( UPGRADE_FAILURES + 1 ))
+    fi
+}
+
+# cond_check counts the conditional-write phase apart from the rest, so the
+# verdict says which half failed.
+cond_check() {
+    local ok="$1" message="$2"
+    COND_CASES=$(( COND_CASES + 1 ))
+    if [ "$ok" = true ]; then
+        log "upgrade[conditional-write]: pass, $message"
+    else
+        log "upgrade[conditional-write]: FAIL $message"
+        COND_FAILURES=$(( COND_FAILURES + 1 ))
+    fi
+}
+
+# upgrade_build_from builds the earlier release from its tag into the work
+# directory, with that release's own Makefile and go.mod.
+upgrade_build_from() {
+    local src="$WORK_DIR/upgrade-from"
+    git -C "$REPO_DIR" rev-parse --verify --quiet "refs/tags/$UPGRADE_FROM^{commit}" >/dev/null \
+        || fail "upgrade: tag $UPGRADE_FROM is not in this clone (git fetch origin tag $UPGRADE_FROM)"
+    mkdir -p "$src"
+    git -C "$REPO_DIR" archive "$UPGRADE_FROM" | tar -x -C "$src"
+
+    # A release that already writes scoped tombstones would leave no legacy
+    # row, and the reclaim check below would test nothing.
+    if grep -q 'deleted-epoch:' "$src/internal/gate/handlers/delete_object.go"; then
+        fail "upgrade: $UPGRADE_FROM already writes scoped tombstones, so it cannot leave a legacy one"
+    fi
+
+    log "upgrade: building $UPGRADE_FROM from its tag"
+    GOWORK=off make -C "$src" go_build >"$RUN_DIR/upgrade-build.log" 2>&1 \
+        || fail "upgrade: building $UPGRADE_FROM failed; see $RUN_DIR/upgrade-build.log"
+    UPGRADE_FROM_BIN="$src/bin/s3d"
+}
+
+render_upgrade_profile() {
+    render_profile "$CONFIG_DIR/$CONFIG_NAME.toml" "$UPGRADE_CONFIG" "$(( PORT_OFFSET + 1000 ))"
+    cat >> "$UPGRADE_CONFIG" <<'PROFILE'
+
+[reaper]
+interval_seconds = 2
+PROFILE
+    cp "$UPGRADE_CONFIG" "$RUN_DIR/$UPGRADE_CLUSTER.toml"
+}
+
+# upgrade_wait_ready polls every host's readiness gate, which answers only once
+# the host sees a meta leader and its blob nodes are open.
+upgrade_wait_ready() {
+    local label="$1" admin addr deadline
+    admin="$(awk -F= '/^[[:space:]]*admin_port[[:space:]]*=/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' "$UPGRADE_CONFIG")"
+    [ -n "$admin" ] || fail "upgrade: $UPGRADE_CONFIG names no admin_port"
+    deadline=$(( $(date +%s) + 90 ))
+    for addr in $(parse_hosts "$UPGRADE_CONFIG" | awk '{ print $2 }'); do
+        until curl -fsS --max-time 5 "http://$addr:$admin/readyz" >/dev/null 2>&1; do
+            [ "$(date +%s)" -lt "$deadline" ] \
+                || fail "upgrade: $addr did not report ready within 90s $label"
+            sleep 2
+        done
+    done
+    log "upgrade: every host reports ready $label"
+}
+
+# upgrade_running_binary reports whether every host process runs the named
+# binary, which is the version check: one build, so one version.
+upgrade_running_binary() {
+    local want pidfile pid got
+    want="$(readlink -f "$1")"
+    for pidfile in "$PREDA_DIR/$UPGRADE_CLUSTER"/pids/*.pid; do
+        [ -e "$pidfile" ] || return 1
+        pid="$(cat "$pidfile")"
+        got="$(readlink -f "/proc/$pid/exe" 2>/dev/null)" || return 1
+        [ "$got" = "$want" ] || { log "upgrade: pid $pid runs $got, not $want"; return 1; }
+    done
+}
+
+# upgrade_save_logs copies the node logs before a restart, because start.sh
+# truncates each log when it launches the host again.
+upgrade_save_logs() {
+    mkdir -p "$RUN_DIR/logs-upgrade/$1"
+    cp -R "$PREDA_DIR/$UPGRADE_CLUSTER/logs/." "$RUN_DIR/logs-upgrade/$1/" 2>/dev/null || true
+}
+
+# upgrade_put writes one object and records "bucket key version etag body". It
+# prints nothing and fails when the write is not acknowledged.
+upgrade_put() {
+    local gate="$1" bucket="$2" key="$3" body="$4" out etag version
+    out="$(aws_s3 "$gate" --cli-connect-timeout 10 --cli-read-timeout 120 \
+        s3api put-object --bucket "$bucket" --key "$key" --body "$body" \
+        --query '[ETag, VersionId]' --output text 2>>"$RUN_DIR/upgrade-errors.txt")" || return 1
+    read -r etag version <<< "$out"
+    [ -n "$etag" ] || return 1
+    case "$version" in ""|None|null) version=- ;; esac
+    echo "$bucket $key $version $etag $body" >> "$UPGRADE_ACKED"
+}
+
+# upgrade_get reads one object, or one version of it, and prints its ETag.
+upgrade_get() {
+    local gate="$1" bucket="$2" key="$3" version="$4" out="$5"
+    local args=(--bucket "$bucket" --key "$key")
+    [ "$version" = - ] || args+=(--version-id "$version")
+    aws_s3 "$gate" --cli-connect-timeout 10 --cli-read-timeout 120 \
+        s3api get-object "${args[@]}" "$out" --query ETag --output text 2>>"$RUN_DIR/upgrade-errors.txt"
+}
+
+# upgrade_readback reads every acknowledged record through one gate and checks
+# its body and ETag, logging each one that differs.
+upgrade_readback() {
+    local gate="$1" label="$2" got="$WORK_DIR/upgrade-got.bin"
+    local bucket key version etag body seen ok=0 total=0
+    while read -r bucket key version etag body <&3; do
+        total=$(( total + 1 ))
+        seen="$(upgrade_get "$gate" "$bucket" "$key" "$version" "$got" || true)"
+        if [ "$seen" = "$etag" ] && cmp -s "$body" "$got"; then
+            ok=$(( ok + 1 ))
+        else
+            log "upgrade: $bucket/$key version $version read ETag '${seen:-none}' want $etag through $gate"
+        fi
+    done 3< "$UPGRADE_ACKED"
+    upgrade_check "$([ "$total" -gt 0 ] && [ "$ok" -eq "$total" ] && echo true || echo false)" \
+        "$ok of $total acknowledged objects and versions read back with body and ETag through $gate $label"
+}
+
+# upgrade_dump writes the dump of one stopped node's Badger store to a file,
+# and returns 1 when the store is missing or cannot be read. The callers below
+# run in a command substitution, so each failure is returned, not exited.
+upgrade_dump() {
+    local mode="$1" dir="$2" out="$3"
+    if [ ! -d "$dir" ]; then
+        echo "upgrade: the $mode store $dir is missing" >&2
+        return 1
+    fi
+    if ! "$BADGER_PROBE" -mode "$mode" "$dir" > "$out" 2>>"$RUN_DIR/upgrade-errors.txt"; then
+        echo "upgrade: the $mode store $dir could not be dumped" >&2
+        return 1
+    fi
+}
+
+# upgrade_tombstone_epochs prints the epoch of the legacy tombstone of
+# bucket/key once per meta store that holds it, and returns 1 when a store
+# cannot be read or holds a tombstone of the key that does not decode.
+upgrade_tombstone_epochs() {
+    local bucket="$1" key="$2" host node dump="$WORK_DIR/upgrade-meta.dump" rows
+    while read -r host node <&3; do
+        upgrade_dump meta "$PREDA_DIR/$UPGRADE_CLUSTER/host-$host/node-$node/badger" "$dump" || return 1
+        rows="$(grep -F 'objects/deleted:' "$dump" | grep -F "/$bucket/$key  " || true)"
+        [ -n "$rows" ] || continue
+        if grep -qF 'tombstone undecodable' <<< "$rows"; then
+            echo "upgrade: meta node $node holds a tombstone of $bucket/$key that does not decode" >&2
+            return 1
+        fi
+        grep -F "tombstone bucket=$bucket key=$key epoch=" <<< "$rows" | sed 's/.* epoch=//' || true
+    done 3< <(meta_nodes "$UPGRADE_CONFIG")
+}
+
+# upgrade_intents_on_disk counts the meta stores that still hold a write intent
+# for bucket/key. The cluster must be stopped: Badger locks its store.
+upgrade_intents_on_disk() {
+    local bucket="$1" key="$2" hash host node held=0 dump="$WORK_DIR/upgrade-meta.dump"
+    hash="$(printf '%s' "$bucket/$key" | sha256sum | awk '{ print $1 }')"
+    while read -r host node <&3; do
+        upgrade_dump meta "$PREDA_DIR/$UPGRADE_CLUSTER/host-$host/node-$node/badger" "$dump" || return 1
+        if grep -qF "intents/<$hash" "$dump"; then
+            held=$(( held + 1 ))
+        fi
+    done 3< <(meta_nodes "$UPGRADE_CONFIG")
+    echo "$held"
+}
+
+# upgrade_shards_on_host prints "<node> <index>" for every shard of bucket/key
+# that the placement puts on host, handoff excluded.
+upgrade_shards_on_host() {
+    local bucket="$1" key="$2" host="$3" placed
+    placed="$("$SHARD_PROBE" -config "$UPGRADE_CONFIG" -bucket "$bucket" -key "$key")" || return 1
+    awk -v h="host=$host" '$2 != "role=handoff" && $4 == h {
+        sub(/^node=/, "", $3); sub(/^shard=/, "", $1); print $3, $1 }' <<< "$placed"
+}
+
+# upgrade_shard_rows prints each row that a stopped blob node on host holds for
+# a shard of bucket/key at epoch: live, prepared or retained.
+upgrade_shard_rows() {
+    local bucket="$1" key="$2" host="$3" epoch="$4" hash node index placed dump="$WORK_DIR/upgrade-blob.dump"
+    hash="$(printf '%s' "$bucket/$key" | sha256sum | awk '{ print substr($1, 1, 16) }')"
+    placed="$(upgrade_shards_on_host "$bucket" "$key" "$host")" || return 1
+    if [ -z "$placed" ]; then
+        echo "upgrade: the placement of $bucket/$key puts no shard on host $host" >&2
+        return 1
+    fi
+    while read -r node index <&3; do
+        upgrade_dump blob "$PREDA_DIR/$UPGRADE_CLUSTER/host-$host/node-$node/db" "$dump" || return 1
+        grep -E "^(shard|prep|retain) +key=$hash\.\. index=$index  epoch=$epoch " "$dump" \
+            | sed "s/^/node=$node /" || true
+    done 3<<< "$placed"
+}
+
+# cond_put sends PutObject with If-None-Match: * and prints "200 <etag>",
+# "412", or the error code the gate answered instead.
+cond_put() {
+    local gate="$1" bucket="$2" key="$3" body="$4" err="$WORK_DIR/upgrade-cond.err" out
+    if out="$(aws_s3 "$gate" --cli-connect-timeout 10 --cli-read-timeout 120 \
+        s3api put-object --bucket "$bucket" --key "$key" --body "$body" --if-none-match '*' \
+        --query ETag --output text 2>"$err")"; then
+        echo "200 $out"
+        return
+    fi
+    cat "$err" >> "$RUN_DIR/upgrade-errors.txt"
+    if grep -q '(PreconditionFailed)' "$err"; then
+        echo 412
+    else
+        echo "error $(grep -o '([A-Za-z]*)' "$err" | head -1)"
+    fi
+}
+
+run_upgrade() {
+    local src_dir="$WORK_DIR/upgrade-bodies" got="$WORK_DIR/upgrade-got.bin"
+    local victim gate gates=() i key body doomed="" held new_bin
+
+    BADGER_PROBE="$WORK_DIR/badgerdump"
+    go build -o "$BADGER_PROBE" "$REPO_DIR/scripts/bench/badgerdump"
+    TOMB_PROBE="$WORK_DIR/tombstones"
+    go build -o "$TOMB_PROBE" "$REPO_DIR/scripts/bench/tombstones"
+    new_bin="$REPO_DIR/bin/s3d"
+    [ -x "$new_bin" ] || fail "upgrade: $new_bin is missing (run make build)"
+
+    upgrade_build_from
+    render_upgrade_profile
+    mkdir -p "$src_dir"
+    : > "$UPGRADE_ACKED"
+
+    # --- Phase: the earlier release writes the data ---
+    log "upgrade: starting $UPGRADE_CLUSTER on $UPGRADE_FROM"
+    PREDA_S3D_BINARY="$UPGRADE_FROM_BIN" "$SCRIPTS_DIR/start.sh" -w "$UPGRADE_CLUSTER"
+    upgrade_wait_ready "on $UPGRADE_FROM"
+    upgrade_running_binary "$UPGRADE_FROM_BIN" \
+        || fail "upgrade: not every host runs the $UPGRADE_FROM build"
+
+    # The host that is down for the delete is the last, and the meta group
+    # keeps quorum without it, so the delete measures a failed shard fan-out
+    # rather than a lost quorum.
+    victim="$(parse_hosts "$UPGRADE_CONFIG" | awk 'END { print $1 }')"
+    gate="$(survivor_gate "$UPGRADE_CONFIG" "$victim")"
+    [ -n "$gate" ] || fail "upgrade: no gate survives losing host $victim"
+    mapfile -t gates < <(gate_endpoints "$UPGRADE_CONFIG" | sed 's#^#https://#')
+
+    aws_s3 "$gate" s3 mb "s3://$UPGRADE_PLAIN" >/dev/null
+    aws_s3 "$gate" s3 mb "s3://$UPGRADE_VERSIONED" >/dev/null
+    aws_s3 "$gate" s3api put-bucket-versioning --bucket "$UPGRADE_VERSIONED" \
+        --versioning-configuration Status=Enabled
+
+    local written=0 want=0
+    for i in $(seq 1 "$UPGRADE_KEYS"); do
+        key="$(printf 'plain-%03d.bin' "$i")"
+        body="$src_dir/$key"
+        openssl rand -out "$body" $(( 65536 * i ))
+        want=$(( want + 1 ))
+        upgrade_put "$gate" "$UPGRADE_PLAIN" "$key" "$body" && written=$(( written + 1 ))
+    done
+    for i in $(seq 1 "$UPGRADE_VERSIONS"); do
+        body="$src_dir/doc-v$i.bin"
+        openssl rand -out "$body" $(( 131072 + i ))
+        want=$(( want + 1 ))
+        upgrade_put "$gate" "$UPGRADE_VERSIONED" doc.bin "$body" && written=$(( written + 1 ))
+    done
+    body="$src_dir/single.bin"
+    openssl rand -out "$body" 1048576
+    want=$(( want + 1 ))
+    upgrade_put "$gate" "$UPGRADE_VERSIONED" single.bin "$body" && written=$(( written + 1 ))
+    [ "$written" -eq "$want" ] \
+        || fail "upgrade: $written of $want writes on $UPGRADE_FROM were acknowledged, so nothing below is attributable"
+    log "upgrade: $written objects and versions acknowledged on $UPGRADE_FROM"
+
+    # The delete target must keep a shard on the host that goes down, or its
+    # fan-out succeeds and no tombstone is written.
+    for i in $(seq 1 64); do
+        key="$(printf 'doomed-%03d.bin' "$i")"
+        if "$SHARD_PROBE" -config "$UPGRADE_CONFIG" -bucket "$UPGRADE_PLAIN" -key "$key" \
+            | awk -v h="host=$victim" '$2 != "role=handoff" && $4 == h { f = 1 } END { exit !f }'; then
+            doomed="$key"
+            break
+        fi
+    done
+    [ -n "$doomed" ] || fail "upgrade: no candidate key places a shard on host $victim"
+    openssl rand -out "$src_dir/$doomed" 262144
+    aws_s3 "$gate" s3api put-object --bucket "$UPGRADE_PLAIN" --key "$doomed" \
+        --body "$src_dir/$doomed" >/dev/null \
+        || fail "upgrade: writing $doomed on $UPGRADE_FROM failed"
+
+    upgrade_readback "$gate" "on $UPGRADE_FROM, before the outage"
+
+    NODE_MODE=upgrade
+    stop_host "$UPGRADE_CLUSTER" "$victim"
+    log "upgrade: deleting $doomed with shard host $victim down"
+    aws_s3 "$gate" --cli-connect-timeout 10 --cli-read-timeout 120 \
+        s3api delete-object --bucket "$UPGRADE_PLAIN" --key "$doomed" >/dev/null \
+        2>>"$RUN_DIR/upgrade-errors.txt" \
+        || fail "upgrade: the delete of $doomed with host $victim down was not acknowledged"
+
+    # --- Phase: stop every node and install the new release on all of them ---
+    upgrade_save_logs "1-$UPGRADE_FROM"
+    log "upgrade: stopping every node, with host $victim still down"
+    stop_clusters
+
+    local epochs tomb_epoch legacy_rows
+    epochs="$(upgrade_tombstone_epochs "$UPGRADE_PLAIN" "$doomed")" \
+        || fail "upgrade: the meta stores could not be inspected for the tombstone of $doomed"
+    held="$(grep -c . <<< "$epochs" || true)"
+    upgrade_check "$([ "$held" -gt 0 ] && echo true || echo false)" \
+        "the stopped cluster holds the legacy tombstone of $doomed in $held meta store(s)"
+    [ "$held" -gt 0 ] \
+        || fail "upgrade: no legacy tombstone survived to the upgrade, so the reclaim check would test nothing"
+    [ "$(sort -u <<< "$epochs" | grep -c .)" -eq 1 ] \
+        || fail "upgrade: the meta stores disagree on the epoch of the tombstone of $doomed: $(sort -u <<< "$epochs" | tr '\n' ' ')"
+    tomb_epoch="$(head -1 <<< "$epochs")"
+    grep -qxE '[0-9a-f]{16}' <<< "$tomb_epoch" \
+        || fail "upgrade: the tombstone of $doomed names no epoch: '$tomb_epoch'"
+
+    # The host that was down for the delete still holds its shard, at the epoch
+    # the tombstone owes. That shard is what the reaper must reclaim.
+    legacy_rows="$(upgrade_shard_rows "$UPGRADE_PLAIN" "$doomed" "$victim" "$tomb_epoch")" \
+        || fail "upgrade: the blob stores of host $victim could not be inspected before the upgrade"
+    printf '%s\n' "$legacy_rows" > "$RUN_DIR/upgrade-legacy-shards.txt"
+    upgrade_check "$(grep -q 'shard  key=' <<< "$legacy_rows" && echo true || echo false)" \
+        "host $victim holds the legacy shard of $doomed at the tombstone's epoch $tomb_epoch before the upgrade"
+
+    log "upgrade: starting every node on $(git -C "$REPO_DIR" rev-parse --short HEAD)"
+    "$SCRIPTS_DIR/start.sh" -w "$UPGRADE_CLUSTER"
+    upgrade_wait_ready "after the upgrade"
+    if upgrade_running_binary "$new_bin"; then
+        upgrade_check true "every host runs the new build"
+    else
+        upgrade_check false "not every host runs the new build"
+    fi
+
+    # --- Phase: the new release reads the old data ---
+    warm_gate "${gates[0]}" "$UPGRADE_PLAIN" plain-001.bin upgrade \
+        || fail "upgrade: no gate served after the upgrade"
+    for gate in "${gates[@]}"; do
+        upgrade_readback "$gate" "after the upgrade"
+    done
+
+    local versions
+    versions="$(aws_s3 "${gates[0]}" s3api list-object-versions --bucket "$UPGRADE_VERSIONED" \
+        --prefix doc.bin --query 'length(Versions)' --output text 2>>"$RUN_DIR/upgrade-errors.txt" || true)"
+    upgrade_check "$([ "$versions" = "$UPGRADE_VERSIONS" ] && echo true || echo false)" \
+        "doc.bin lists $versions of $UPGRADE_VERSIONS versions after the upgrade"
+
+    local head_err="$WORK_DIR/upgrade-head.err"
+    if aws_s3 "${gates[0]}" s3api head-object --bucket "$UPGRADE_PLAIN" --key "$doomed" >/dev/null 2>"$head_err"; then
+        upgrade_check false "$doomed, deleted on $UPGRADE_FROM, is readable again after the upgrade"
+    else
+        upgrade_check "$(grep -q '(404)' "$head_err" && echo true || echo false)" \
+            "$doomed, deleted on $UPGRADE_FROM, answers 404 after the upgrade"
+    fi
+
+    local deadline reclaimed=false listing started
+    started="$(date +%s)"
+    deadline=$(( started + UPGRADE_DEADLINE ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if listing="$("$TOMB_PROBE" -config "$UPGRADE_CONFIG" -ca "$CA_FILE" 2>>"$RUN_DIR/upgrade-errors.txt")" \
+            && ! grep -qF "bucket=$UPGRADE_PLAIN key=$doomed epoch=" <<< "$listing"; then
+            reclaimed=true
+            break
+        fi
+        sleep 2
+    done
+    printf '%s\n' "${listing:-}" > "$RUN_DIR/upgrade-tombstones.txt"
+    upgrade_check "$reclaimed" \
+        "the reaper reclaimed the legacy tombstone of $doomed $(( $(date +%s) - started ))s after the first probe"
+
+    # --- Phase: conditional-write ---
+    # Counted on its own, so it does not hide the result of the upgrade itself.
+    local cond_key="conditional.bin" first second answer cond_etag=""
+    first="$src_dir/conditional-1.bin"
+    second="$src_dir/conditional-2.bin"
+    openssl rand -out "$first" 65536
+    openssl rand -out "$second" 65536
+
+    answer="$(cond_put "${gates[0]}" "$UPGRADE_PLAIN" "$cond_key" "$first")"
+    cond_check "$([ "${answer%% *}" = 200 ] && echo true || echo false)" \
+        "If-None-Match: * on new key $cond_key answered ${answer}, want 200"
+    [ "${answer%% *}" = 200 ] && cond_etag="${answer#* }"
+
+    answer="$(cond_put "${gates[1]}" "$UPGRADE_PLAIN" "$cond_key" "$second")"
+    cond_check "$([ "$answer" = 412 ] && echo true || echo false)" \
+        "a second If-None-Match: * on $cond_key answered ${answer}, want 412"
+
+    # --- Phase: restart every node and read the conditional object back ---
+    upgrade_save_logs 2-upgraded
+    log "upgrade: restarting every node"
+    stop_clusters
+    legacy_rows="$(upgrade_shard_rows "$UPGRADE_PLAIN" "$doomed" "$victim" "$tomb_epoch")" \
+        || fail "upgrade: the blob stores of host $victim could not be inspected after the reclaim"
+    printf '%s\n' "$legacy_rows" > "$RUN_DIR/upgrade-reclaimed-shards.txt"
+    upgrade_check "$([ -z "$legacy_rows" ] && echo true || echo false)" \
+        "host $victim holds no shard of $doomed at epoch $tomb_epoch after the reclaim"
+    held="$(upgrade_intents_on_disk "$UPGRADE_PLAIN" "$cond_key")" \
+        || fail "upgrade: the meta stores could not be inspected for write intents of $cond_key"
+    cond_check "$([ "$held" -eq 0 ] && echo true || echo false)" \
+        "$held meta store(s) hold a write intent for $cond_key before the restart, want 0"
+    "$SCRIPTS_DIR/start.sh" -w "$UPGRADE_CLUSTER"
+    upgrade_wait_ready "after the restart"
+    warm_gate "${gates[0]}" "$UPGRADE_PLAIN" plain-001.bin upgrade \
+        || fail "upgrade: no gate served after the restart"
+
+    local seen
+    for gate in "${gates[@]}"; do
+        upgrade_readback "$gate" "after the restart"
+        seen="$(upgrade_get "$gate" "$UPGRADE_PLAIN" "$cond_key" - "$got" || true)"
+        cond_check "$([ -n "$cond_etag" ] && [ "$seen" = "$cond_etag" ] && cmp -s "$first" "$got" && echo true || echo false)" \
+            "$cond_key reads back the first body with ETag ${cond_etag:-none} through $gate after the restart"
+    done
+
+    upgrade_save_logs 3-restarted
+    log "upgrade: stopping $UPGRADE_CLUSTER"
+    stop_clusters
+    held="$(upgrade_intents_on_disk "$UPGRADE_PLAIN" "$cond_key")" \
+        || fail "upgrade: the meta stores could not be inspected for write intents of $cond_key"
+    cond_check "$([ "$held" -eq 0 ] && echo true || echo false)" \
+        "$held meta store(s) hold a write intent for $cond_key after the restart, want 0"
+
+    if [ "$UPGRADE_FAILURES" -eq 0 ]; then
+        log "upgrade: passed $UPGRADE_CASES assertions"
+    else
+        log "upgrade: FAILED $UPGRADE_FAILURES of $UPGRADE_CASES assertions"
+    fi
+    if [ "$COND_FAILURES" -eq 0 ]; then
+        log "upgrade[conditional-write]: passed $COND_CASES assertions"
+    else
+        log "upgrade[conditional-write]: FAILED $COND_FAILURES of $COND_CASES assertions"
+    fi
+}
+
+if [ "$SCENARIO" = upgrade ]; then
+    run_upgrade
+    echo "Stress results: $RUN_DIR"
+    [ $(( UPGRADE_FAILURES + COND_FAILURES )) -eq 0 ] \
+        || fail "upgrade failed $UPGRADE_FAILURES of $UPGRADE_CASES upgrade assertions and $COND_FAILURES of $COND_CASES conditional-write assertions"
+    exit 0
+fi
+
+# --- Scenario: conditional ---
+#
+# Conditional PutObject through every gate of a cluster that takes only
+# conditional writes: a create race, compare-and-swap writers, and two SIGKILL
+# rounds, one of a follower host and one of the meta leader's host.
+
+CS_CLUSTER="${CONFIG_NAME}-conditional"
+CS_CONFIG="$PREDA_CONFIG_DIR/$CS_CLUSTER.toml"
+CS_PLAIN="stress-cond-plain"
+CS_ENABLED="stress-cond-enabled"
+CS_SUSPENDED="stress-cond-suspended"
+CS_PACE="${STRESS_COND_PACE:-6}"
+CS_SETTLE="${STRESS_COND_SETTLE:-180}"
+CS_CAS_KEYS="${STRESS_COND_CAS_KEYS:-2}"
+CS_CAS_ATTEMPTS="${STRESS_COND_CAS_ATTEMPTS:-6}"
+CS_DIR="$WORK_DIR/conditional"
+CS_OUT="$RUN_DIR/conditional"
+CS_EXPECT="$CS_DIR/expect.txt"
+CS_FAILURES=0
+CS_CASES=0
+
+cs_check() {
+    local ok="$1" message="$2"
+    CS_CASES=$(( CS_CASES + 1 ))
+    if [ "$ok" = true ]; then
+        log "conditional: pass, $message"
+    else
+        log "conditional: FAIL $message"
+        CS_FAILURES=$(( CS_FAILURES + 1 ))
+    fi
+}
+
+render_conditional_profile() {
+    render_profile "$CONFIG_DIR/$CONFIG_NAME.toml" "$CS_CONFIG" "$(( PORT_OFFSET + 1100 ))"
+    pin_availability "$CS_CONFIG" true true
+    pin_repair_off "$CS_CONFIG"
+    cat >> "$CS_CONFIG" <<'PROFILE'
+
+[reaper]
+interval_seconds = 2
+intent_max_age_seconds = 20
+PROFILE
+    cp "$CS_CONFIG" "$RUN_DIR/$CS_CLUSTER.toml"
+}
+
+# kill_host is stop_host with SIGKILL, so the host gets no chance to finish
+# anything; it waits until the process is gone.
+kill_host() {
+    local cluster="$1" host="$2" pidfile pid waited=0
+    pidfile="$PREDA_DIR/$cluster/pids/host-${host}.pid"
+    [ -f "$pidfile" ] || fail "$NODE_MODE: no pidfile for host $host"
+    pid="$(cat "$pidfile")"
+    kill -KILL "$pid" 2>/dev/null || true
+    while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 30 ]; do
+        sleep 1
+        waited=$(( waited + 1 ))
+    done
+    kill -0 "$pid" 2>/dev/null && fail "$NODE_MODE: host $host survived SIGKILL"
+    rm -f "$pidfile"
+    log "$NODE_MODE: host $host killed with SIGKILL"
+}
+
+# cs_wait_ready polls the readiness gate of every host except the one named in
+# $2, which may be empty.
+cs_wait_ready() {
+    local label="$1" skip="${2:-}" admin host addr deadline
+    admin="$(awk -F= '/^[[:space:]]*admin_port[[:space:]]*=/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' "$CS_CONFIG")"
+    deadline=$(( $(date +%s) + 90 ))
+    while read -r host addr _; do
+        [ "$host" = "$skip" ] && continue
+        until curl -fsS --max-time 5 "http://$addr:$admin/readyz" >/dev/null 2>&1; do
+            [ "$(date +%s)" -lt "$deadline" ] \
+                || fail "conditional: $addr did not report ready within 90s $label"
+            sleep 2
+        done
+    done < <(parse_hosts "$CS_CONFIG")
+    log "conditional: every running host reports ready $label"
+}
+
+cs_start_hosts() {
+    local skip="${1:-}" host
+    for host in $(parse_hosts "$CS_CONFIG" | awk '{ print $1 }'); do
+        [ "$host" = "$skip" ] || start_host "$CS_CLUSTER" "$host"
+    done
+}
+
+# cs_stop_hosts stops each host with SIGTERM. Unlike stop.sh it leaves the
+# loopback aliases in place, so start_host can bring the hosts back.
+cs_stop_hosts() {
+    local host
+    for host in $(parse_hosts "$CS_CONFIG" | awk '{ print $1 }'); do
+        [ -f "$PREDA_DIR/$CS_CLUSTER/pids/host-${host}.pid" ] && stop_host "$CS_CLUSTER" "$host"
+    done
+    return 0
+}
+
+cs_save_logs() {
+    mkdir -p "$CS_OUT/logs/$1"
+    cp -R "$PREDA_DIR/$CS_CLUSTER/logs/." "$CS_OUT/logs/$1/" 2>/dev/null || true
+}
+
+# cs_listing prints the tombstone and intent listing, and fails when the
+# cluster did not answer it.
+cs_listing() {
+    "$TOMB_PROBE" -config "$CS_CONFIG" -ca "$CA_FILE" -timeout 15s 2>>"$CS_DIR/probe-errors.txt"
+}
+
+# cs_settle polls the intent table until it is empty, against a deadline.
+cs_settle() {
+    local label="$1" started deadline listing="" empty=false
+    started="$(date +%s)"
+    deadline=$(( started + CS_SETTLE ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if listing="$(cs_listing)" && grep -qx 'intents=0' <<< "$listing"; then
+            empty=true
+            break
+        fi
+        sleep 2
+    done
+    printf '%s\n' "$listing" > "$CS_OUT/intents-$label.txt"
+    cs_check "$empty" "the intent table is empty $(( $(date +%s) - started ))s after $label"
+    [ "$empty" = true ] || fail "conditional: the intents never settled after $label, so nothing below is attributable"
+}
+
+cs_etag_of() {
+    md5sum "$1" | awk '{ print $1 }'
+}
+
+# cs_race runs racedput for one key, with the headers after the sixth argument.
+cs_race() {
+    local out="$1" bucket="$2" key="$3" endpoints="$4" bodies="$5" pace="$6" h args=()
+    shift 6
+    for h in "$@"; do args+=(-header "$h"); done
+    "$RACE_PROBE" -endpoints "$endpoints" -bucket "$bucket" -key "$key" -bodies "$bodies" \
+        -pace "${pace}s" -region "$REGION" -access-key "$ACCESS_KEY" -secret-key "$SECRET_KEY" \
+        "${args[@]}" > "$out" 2>>"$CS_DIR/probe-errors.txt" || true
+}
+
+# cs_answer prints "status etag start_ms end_ms" for a one-writer race, with
+# status "none" when the writer got no answer.
+cs_answer() {
+    awk '/^writer=/ {
+        s = "none"; e = "-"; st = "-"; en = "-"
+        for (i = 1; i <= NF; i++) {
+            n = index($i, "="); k = substr($i, 1, n - 1); v = substr($i, n + 1)
+            if (k == "status") s = v; else if (k == "etag") e = v
+            else if (k == "start_ms") st = v; else if (k == "end_ms") en = v
+        }
+        print s, e, st, en; exit
+    }' "$1"
+}
+
+# cs_read reads bucket/key through gate into out and prints its unquoted ETag,
+# or "absent" for a 404 and "error" for any other failure.
+cs_read() {
+    local gate="$1" bucket="$2" key="$3" out="$4" err="$CS_DIR/read.err" etag
+    if etag="$(aws_s3 "$gate" --cli-connect-timeout 10 --cli-read-timeout 120 \
+        s3api get-object --bucket "$bucket" --key "$key" "$out" --query ETag --output text 2>"$err")"; then
+        echo "${etag//\"/}"
+    elif grep -qE '\((NoSuchKey|404)\)' "$err"; then
+        echo absent
+    else
+        cat "$err" >> "$CS_DIR/read-errors.txt"
+        echo error
+    fi
+}
+
+# cs_state names what bucket/key holds against an expectation line: "a" or
+# "b" for one of its bodies with its ETag, "absent", or "other".
+cs_state() {
+    local gate="$1" bucket="$2" key="$3" body_a="$4" etag_a="$5" body_b="$6" etag_b="$7"
+    local got="$CS_DIR/state.bin" etag
+    etag="$(cs_read "$gate" "$bucket" "$key" "$got")"
+    if [ "$etag" = absent ]; then
+        echo absent
+    elif [ "$body_a" != - ] && [ "$etag" = "$etag_a" ] && cmp -s "$body_a" "$got"; then
+        echo a
+    elif [ "$body_b" != - ] && [ "$etag" = "$etag_b" ] && cmp -s "$body_b" "$got"; then
+        echo b
+    else
+        echo "other(etag=$etag)"
+    fi
+}
+
+# cs_expect records what a write left: rule exact (a), either (a or b), maybe
+# (a or absent) or absent.
+cs_expect() {
+    echo "$*" >> "$CS_EXPECT"
+}
+
+cs_allowed() {
+    case "$1:$2" in
+        exact:a|either:a|either:b|maybe:a|maybe:absent|absent:absent) return 0 ;;
+    esac
+    return 1
+}
+
+# cs_readback holds every recorded write to its rule through each gate named,
+# and requires every gate to report the same state.
+cs_readback() {
+    local label="$1" gate rule bucket key body_a etag_a body_b etag_b state first ok total
+    shift
+    ok=0
+    total=0
+    while read -r rule bucket key body_a etag_a body_b etag_b <&3; do
+        total=$(( total + 1 ))
+        first=""
+        for gate in "$@"; do
+            state="$(cs_state "$gate" "$bucket" "$key" "$body_a" "$etag_a" "$body_b" "$etag_b")"
+            if ! cs_allowed "$rule" "$state"; then
+                log "conditional: $bucket/$key reads $state through $gate, which rule $rule does not allow"
+                first=bad
+                break
+            fi
+            if [ -n "$first" ] && [ "$first" != "$state" ]; then
+                log "conditional: $bucket/$key reads $state through $gate and $first through another gate"
+                first=bad
+                break
+            fi
+            first="$state"
+        done
+        [ "$first" = bad ] || ok=$(( ok + 1 ))
+    done 3< "$CS_EXPECT"
+    cs_check "$([ "$total" -gt 0 ] && [ "$ok" -eq "$total" ] && echo true || echo false)" \
+        "$ok of $total writes read back as their answers allow through ${#@} gate(s) $label"
+}
+
+# --- Phase: create race ---
+cs_create_race() {
+    local writers=6 nkeys=8 rounds=3 endpoints w round k key bodies="" pids=() p
+    local dir="$CS_DIR/race" lines n200 n412 other winner wgate wetag read_gate got etag
+    mkdir -p "$dir"
+    endpoints="$(printf '%s\n' "${CS_GATES[@]}" | paste -sd,)"
+    for w in $(seq 1 "$writers"); do
+        openssl rand -out "$dir/c$w.bin" 65536
+        bodies="${bodies:+$bodies,}$dir/c$w.bin"
+    done
+    for round in $(seq 1 "$rounds"); do
+        pids=()
+        for k in $(seq 1 "$nkeys"); do
+            key="$(printf 'race-r%02d-k%02d.bin' "$round" "$k")"
+            cs_race "$dir/$key.race" "$CS_PLAIN" "$key" "$endpoints" "$bodies" 0 'If-None-Match: *' &
+            pids+=("$!")
+        done
+        for p in "${pids[@]}"; do wait "$p" || true; done
+        log "conditional: race round $round sent $writers If-None-Match: * writers at each of $nkeys keys"
+    done
+
+    got="$dir/got.bin"
+    for round in $(seq 1 "$rounds"); do
+        for k in $(seq 1 "$nkeys"); do
+            key="$(printf 'race-r%02d-k%02d.bin' "$round" "$k")"
+            lines="$(grep '^writer=' "$dir/$key.race" || true)"
+            n200="$(grep -c ' status=200 ' <<< "$lines" || true)"
+            n412="$(grep -c ' status=412 ' <<< "$lines" || true)"
+            other="$(grep -v -e ' status=200 ' -e ' status=412 ' <<< "$lines" \
+                | grep -oE 'status=[0-9]+|outcome=client_error' | sort | uniq -c | paste -sd' ' || true)"
+            cs_check "$([ "$n200" -eq 1 ] && [ "$n412" -eq $(( writers - 1 )) ] && echo true || echo false)" \
+                "$key took $n200 answer 200 and $n412 answer 412 of $writers writers${other:+, and also $other}"
+            [ "$n200" -eq 1 ] || continue
+            winner="$(awk '/ status=200 / { sub(/^writer=/, "", $1); print $1 }' <<< "$lines")"
+            wgate="$(awk '/ status=200 / { sub(/^endpoint=/, "", $2); print $2 }' <<< "$lines")"
+            wetag="$(awk '/ status=200 / { for (i = 1; i <= NF; i++) if ($i ~ /^etag=/) { sub(/^etag=/, "", $i); print $i } }' <<< "$lines")"
+            read_gate="$(printf '%s\n' "${CS_GATES[@]}" | grep -vxF "$wgate" | head -1 || true)"
+            etag="$(cs_read "$read_gate" "$CS_PLAIN" "$key" "$got")"
+            cs_check "$([ "$etag" = "$wetag" ] && cmp -s "$dir/$winner.bin" "$got" && echo true || echo false)" \
+                "$key reads back the body of winner $winner with ETag $wetag through $read_gate, which did not write it"
+            cs_expect exact "$CS_PLAIN" "$key" "$dir/$winner.bin" "$wetag" - -
+        done
+    done
+    cp "$dir"/*.race "$CS_OUT/" 2>/dev/null || true
+}
+
+# --- Phase: compare-and-swap ---
+# cs_cas_check holds one key's casloop record to the counter, the 409 rule and,
+# on the Enabled bucket, the version chain.
+cs_cas_check() {
+    local bucket="$1" key="$2" rec="$3" status="$4"
+    local n200 dup bad n409 stopped seen final_etag final_head final_counter final_id want_id want_etag
+    local got="$CS_DIR/cas/$bucket-$key.final"
+
+    cs_check "$([ "$status" -eq 0 ] && grep -q '^seed status=200 ' "$rec" && echo true || echo false)" \
+        "$bucket/$key was seeded with If-None-Match: * (casloop exit $status)"
+    bad="$(grep -E '^(put|read) ' "$rec" | grep -vE '^put .* status=(200|409|412) |^read .* status=200 etag=[^ ]+ counter=' || true)"
+    cs_check "$([ -z "$bad" ] && echo true || echo false)" \
+        "$bucket/$key: every write answered 200, 409 or 412 and every read 200 with no fault injected"
+    [ -z "$bad" ] || printf '%s\n' "$bad" | head -5 | while read -r line; do log "conditional: $bucket/$key unexpected: $line"; done
+
+    n200="$(grep -cE '^put .* status=200 ' "$rec" || true)"
+    n409="$(grep -cE '^put .* status=409 ' "$rec" || true)"
+    grep -E '^put .* status=409 ' "$rec" | while read -r line; do log "conditional: $bucket/$key 409: $line"; done || true
+    log "conditional: $bucket/$key counted $n409 answer(s) 409 and $n200 answer(s) 200"
+    dup="$(grep -E '^put .* status=200 ' "$rec" | grep -oE ' counter=[0-9]+' | sort | uniq -d | paste -sd' ' || true)"
+    cs_check "$([ -z "$dup" ] && echo true || echo false)" \
+        "$bucket/$key: no two 200 answers claim one counter${dup:+ (claimed twice:$dup)}"
+
+    final_etag="$(cs_read "${CS_GATES[0]}" "$bucket" "$key" "$got")"
+    final_head="$(head -1 "$got" 2>/dev/null || true)"
+    final_counter="$(grep -oE '^counter=[0-9]+' <<< "$final_head" | cut -d= -f2 || true)"
+    final_id="$(grep -oE ' body=[^ ]+' <<< "$final_head" | cut -d= -f2 || true)"
+    if [ "$n200" -eq 0 ]; then
+        want_id=seed
+        want_etag="$(awk '/^seed / { for (i = 1; i <= NF; i++) if ($i ~ /^etag=/) { sub(/^etag=/, "", $i); print $i } }' "$rec")"
+    else
+        want_id="$(grep -E "^put .* status=200 .* counter=$n200 " "$rec" | grep -oE ' body=[^ ]+' | cut -d= -f2 | head -1 || true)"
+        want_etag="$(grep -E "^put .* status=200 .* counter=$n200 " "$rec" | grep -oE ' etag=[^ ]+' | cut -d= -f2 | head -1 || true)"
+    fi
+    cs_check "$([ "$final_counter" = "$n200" ] && [ "$final_id" = "$want_id" ] && [ "$final_etag" = "$want_etag" ] && echo true || echo false)" \
+        "$bucket/$key ends at counter ${final_counter:-none} from ${final_id:-none}, want $n200 from $want_id with ETag $want_etag"
+    cs_expect exact "$bucket" "$key" "$got" "$want_etag" - -
+
+    # Every try of an attempt that stopped on 409 must never have been read.
+    stopped="$(awk '/^attempt / && / result=conflict / { w = ""; a = ""
+        for (i = 1; i <= NF; i++) { if ($i ~ /^writer=/) w = substr($i, 8); if ($i ~ /^attempt=/) a = substr($i, 9) }
+        print w "/" a "/" }' "$rec")"
+    seen=""
+    if [ -n "$stopped" ]; then
+        seen="$( { grep -E '^read .* status=200 ' "$rec" | grep -oE ' body=[^ ]+' | cut -d= -f2; echo "$final_id"; } \
+            | grep -F "$stopped" || true)"
+    fi
+    cs_check "$([ -z "$seen" ] && echo true || echo false)" \
+        "$bucket/$key: $(grep -c . <<< "$stopped" || true) attempt(s) that stopped on 409 changed nothing${seen:+, but read back: $seen}"
+
+    [ "$bucket" = "$CS_ENABLED" ] || return 0
+    cs_version_chain "$bucket" "$key" "$rec" "$n200"
+}
+
+# cs_version_chain requires the versions of an Enabled key to be the seed and
+# each acknowledged write, each one based on the version before it.
+cs_version_chain() {
+    local bucket="$1" key="$2" rec="$3" n200="$4" listing vid vetag
+    local dir="$CS_DIR/cas/versions-$key"
+    local chain="$dir/chain.txt" based counter id prev want broken=""
+    mkdir -p "$dir"
+    : > "$chain"
+    listing="$(aws_s3 "${CS_GATES[0]}" s3api list-object-versions --bucket "$bucket" --prefix "$key" \
+        --query 'Versions[].[VersionId, ETag]' --output text 2>>"$CS_DIR/read-errors.txt" || true)"
+    while read -r vid vetag; do
+        [ -n "$vid" ] || continue
+        aws_s3 "${CS_GATES[0]}" s3api get-object --bucket "$bucket" --key "$key" --version-id "$vid" \
+            "$dir/v.bin" >/dev/null 2>>"$CS_DIR/read-errors.txt" || { broken="unreadable version $vid"; break; }
+        based="$(head -1 "$dir/v.bin")"
+        echo "$(grep -oE '^counter=[0-9]+' <<< "$based" | cut -d= -f2) ${vetag//\"/} $(grep -oE ' body=[^ ]+' <<< "$based" | cut -d= -f2) $(grep -oE ' prev=[^ ]+' <<< "$based" | cut -d= -f2)" >> "$chain"
+    done <<< "$listing"
+    sort -n -o "$chain" "$chain"
+    cp "$chain" "$CS_OUT/versions-$bucket-$key.txt"
+
+    if [ -z "$broken" ]; then
+        prev=""
+        want=0
+        while read -r counter vetag id based; do
+            if [ "$counter" != "$want" ]; then
+                broken="counter $counter where $want was due"
+            elif [ "$want" -eq 0 ] && [ "$id" != seed ]; then
+                broken="the first version is $id, not the seed"
+            elif [ "$want" -gt 0 ] && [ "$based" != "$prev" ]; then
+                broken="version $counter is based on $based, not on version $(( want - 1 )) with ETag $prev"
+            elif [ "$want" -gt 0 ] && ! grep -qE "^put .* status=200 .* counter=$counter body=$id etag=$vetag\$" "$rec"; then
+                broken="version $counter ($id) is no acknowledged write"
+            fi
+            [ -z "$broken" ] || break
+            prev="$vetag"
+            want=$(( want + 1 ))
+        done < "$chain"
+        [ -n "$broken" ] || [ "$want" -eq $(( n200 + 1 )) ] || broken="$want versions for $n200 acknowledged writes"
+    fi
+    cs_check "$([ -z "$broken" ] && echo true || echo false)" \
+        "$bucket/$key versions form one chain of $(( n200 + 1 )) from the seed${broken:+: $broken}"
+}
+
+cs_cas() {
+    local endpoints bucket k key pids=() names=() i status
+    mkdir -p "$CS_DIR/cas"
+    endpoints="$(printf '%s\n' "${CS_GATES[@]}" | paste -sd,)"
+    for bucket in "$CS_PLAIN" "$CS_ENABLED" "$CS_SUSPENDED"; do
+        for k in $(seq 1 "$CS_CAS_KEYS"); do
+            key="$(printf 'cas-k%02d.txt' "$k")"
+            "$CAS_PROBE" -endpoints "$endpoints" -bucket "$bucket" -key "$key" -writers 4 \
+                -attempts "$CS_CAS_ATTEMPTS" -retries 3 -region "$REGION" \
+                -access-key "$ACCESS_KEY" -secret-key "$SECRET_KEY" \
+                > "$CS_DIR/cas/$bucket-$key.cas" 2>>"$CS_DIR/probe-errors.txt" &
+            pids+=("$!")
+            names+=("$bucket $key")
+        done
+    done
+    for i in "${!pids[@]}"; do
+        status=0
+        wait "${pids[$i]}" || status=$?
+        read -r bucket key <<< "${names[$i]}"
+        cp "$CS_DIR/cas/$bucket-$key.cas" "$CS_OUT/"
+        cs_cas_check "$bucket" "$key" "$CS_DIR/cas/$bucket-$key.cas" "$status"
+    done
+}
+
+# --- Phase: crash rounds ---
+# cs_role_host names the host whose meta replica leads, or one that follows.
+cs_role_host() {
+    local role="$1" ids leader
+    mapfile -t ids < <(meta_nodes "$CS_CONFIG" | awk '{ print $2 }')
+    leader="$("$META_PROBE" -config "$CS_CONFIG" -ca "$CA_FILE" "${ids[@]}" 2>/dev/null \
+        | awk '!f && /is_leader=true/ { sub(/^node=/, "", $1); print $1; f = 1 }' || true)"
+    [ -n "$leader" ] || return 1
+    if [ "$role" = leader ]; then
+        meta_nodes "$CS_CONFIG" | awk -v n="$leader" '$2 == n { print $1 }'
+    else
+        meta_nodes "$CS_CONFIG" | awk -v n="$leader" '$2 != n { h = $1 } END { print h }'
+    fi
+}
+
+# cs_keys_on_host prints count keys under prefix whose placement puts an owner
+# shard on host.
+cs_keys_on_host() {
+    local prefix="$1" host="$2" count="$3" i=0 found=0 key
+    while [ "$found" -lt "$count" ] && [ "$i" -lt 256 ]; do
+        i=$(( i + 1 ))
+        key="$(printf '%s-%03d.bin' "$prefix" "$i")"
+        if "$SHARD_PROBE" -config "$CS_CONFIG" -bucket "$CS_PLAIN" -key "$key" \
+            | awk -v h="host=$host" '$2 != "role=handoff" && $4 == h { f = 1 } END { exit !f }'; then
+            echo "$key"
+            found=$(( found + 1 ))
+        fi
+    done
+}
+
+cs_crash_round() {
+    local role="$1" victim victim_gate others=()
+    local writes="$CS_DIR/$role-writes.txt"
+    local key gate kind body seed seed_etag out i n pids=() p answer status etag start end
+    local dir="$CS_DIR/$role" listing pending_seen=false kill_ms deadline round_keys in_flight n=0
+
+    victim="$(cs_role_host "$role")" || fail "conditional: no meta leader to resolve a $role host"
+    [ -n "$victim" ] || fail "conditional: no $role host"
+    victim_gate="$(gate_of "$CS_CONFIG" "$victim")"
+    mapfile -t others < <(parse_hosts "$CS_CONFIG" | awk -v h="$victim" '$1 != h && $3 != "" { print "https://" $2 ":" $3 }')
+    log "conditional: $role round kills host $victim, gate $victim_gate"
+    mkdir -p "$dir"
+    : > "$writes"
+
+    # Fresh creates through the victim's gate, and creates and overwrites with
+    # a shard on its blob node through every gate.
+    for i in 1 2 3; do echo "create $role-create-v-$i.bin $victim_gate" >> "$writes"; done
+    i=0
+    while read -r key; do
+        echo "create $key ${others[$(( i % ${#others[@]} ))]}" >> "$writes"
+        i=$(( i + 1 ))
+    done < <(cs_keys_on_host "$role-create-o" "$victim" 6)
+    i=0
+    while read -r key; do
+        if [ "$i" -lt 3 ]; then
+            echo "overwrite $key $victim_gate" >> "$writes"
+        else
+            echo "overwrite $key ${others[$(( i % ${#others[@]} ))]}" >> "$writes"
+        fi
+        i=$(( i + 1 ))
+    done < <(cs_keys_on_host "$role-over" "$victim" 9)
+    [ "$(grep -c . "$writes")" -eq 18 ] || fail "conditional: too few keys place a shard on host $victim"
+
+    # Seeds go in before the fault, so a 503 here fails the run.
+    while read -r kind key gate <&3; do
+        [ "$kind" = overwrite ] || continue
+        openssl rand -out "$dir/seed-$key" 131072
+        cs_race "$dir/seed-$key.race" "$CS_PLAIN" "$key" "${others[0]}" "$dir/seed-$key" 0 'If-None-Match: *'
+        read -r status etag _ <<< "$(cs_answer "$dir/seed-$key.race")"
+        cs_check "$([ "$status" = 200 ] && [ "$etag" = "$(cs_etag_of "$dir/seed-$key")" ] && echo true || echo false)" \
+            "$role round: seed of $key answered ${status:-nothing} before the fault, want 200"
+    done 3< "$writes"
+
+    while read -r kind key gate <&3; do
+        openssl rand -out "$dir/$key" 262144
+        if [ "$kind" = create ]; then
+            cs_race "$dir/$key.race" "$CS_PLAIN" "$key" "$gate" "$dir/$key" "$CS_PACE" 'If-None-Match: *' &
+        else
+            seed_etag="$(cs_etag_of "$dir/seed-$key")"
+            cs_race "$dir/$key.race" "$CS_PLAIN" "$key" "$gate" "$dir/$key" "$CS_PACE" "If-Match: \"$seed_etag\"" &
+        fi
+        pids+=("$!")
+    done 3< "$writes"
+    round_keys="$(awk '{ print $2 }' "$writes")"
+
+    # The kill waits for the intents, so it lands while bodies are still sending.
+    deadline=$(( $(date +%s) + CS_PACE ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        listing="$(cs_listing || true)"
+        n="$(grep '^intent state=pending ' <<< "$listing" | grep -oE ' key=[^ ]+' | cut -d= -f2 | grep -cxF "$round_keys" || true)"
+        [ "$n" -ge 9 ] && break
+        sleep 0.2
+    done
+    NODE_MODE=conditional
+    kill_ms="$(date +%s%3N)"
+    kill_host "$CS_CLUSTER" "$victim"
+    log "conditional: $role round saw $n pending intents of its writes before the kill"
+
+    deadline=$(( $(date +%s) + 30 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if listing="$(cs_listing)" && grep '^intent state=pending ' <<< "$listing" \
+            | grep -oE ' key=[^ ]+' | cut -d= -f2 | grep -qxF "$round_keys"; then
+            pending_seen=true
+            printf '%s\n' "$listing" > "$CS_OUT/intents-$role-after-kill.txt"
+            break
+        fi
+        sleep 1
+    done
+
+    for p in "${pids[@]}"; do wait "$p" || true; done
+    log "conditional: every $role round writer has its answer"
+    start_host "$CS_CLUSTER" "$victim"
+    cs_wait_ready "after the $role round restart"
+    cs_settle "the $role round"
+
+    in_flight=0
+    while read -r kind key gate <&3; do
+        read -r status etag start end <<< "$(cs_answer "$dir/$key.race")"
+        cp "$dir/$key.race" "$CS_OUT/$role-$key.race"
+        log "conditional: $role round $kind $key through $gate answered ${status:-nothing}"
+        if [ "${start:--}" != - ] && [ "${end:--}" != - ] && [ "$start" -le "$kill_ms" ] && [ "$end" -gt "$kill_ms" ]; then
+            in_flight=$(( in_flight + 1 ))
+        fi
+        body="$dir/$key"
+        seed="$dir/seed-$key"
+        case "$kind:$status" in
+            create:200|overwrite:200)
+                cs_check "$([ "$etag" = "$(cs_etag_of "$body")" ] && echo true || echo false)" \
+                    "$role round: the 200 of $key carries the ETag of its body"
+                cs_expect exact "$CS_PLAIN" "$key" "$body" "$etag" - - ;;
+            create:500|create:none)
+                cs_expect maybe "$CS_PLAIN" "$key" "$body" "$(cs_etag_of "$body")" - - ;;
+            create:412|create:404|create:503)
+                cs_expect absent "$CS_PLAIN" "$key" - - - - ;;
+            overwrite:500|overwrite:none)
+                cs_expect either "$CS_PLAIN" "$key" "$body" "$(cs_etag_of "$body")" "$seed" "$(cs_etag_of "$seed")" ;;
+            overwrite:412|overwrite:404|overwrite:503)
+                cs_expect exact "$CS_PLAIN" "$key" "$seed" "$(cs_etag_of "$seed")" - - ;;
+            *)
+                cs_check false "$role round: $kind $key answered ${status:-nothing}, which no rule accepts" ;;
+        esac
+    done 3< "$writes"
+    cs_check "$([ "$in_flight" -gt 0 ] && echo true || echo false)" \
+        "$role round: $in_flight write(s) were in flight at the kill (inconclusive when none)"
+    cs_check "$pending_seen" "$role round: a pending intent of its writes was seen after the kill (inconclusive when none)"
+
+    [ "$role" = leader ] || return 0
+    cs_fence_evidence "$writes" "$victim_gate"
+}
+
+# cs_fence_evidence requires one write through a surviving gate to log an
+# unknown outcome and a settlement of that same epoch.
+cs_fence_evidence() {
+    local writes="$1" victim_gate="$2" kind key gate epoch found="" logs
+    logs="$PREDA_DIR/$CS_CLUSTER/logs"
+    while read -r kind key gate <&3; do
+        [ "$gate" = "$victim_gate" ] && continue
+        for epoch in $(cat "$logs"/host-*.log | jq -Rr --arg k "$key" \
+            'fromjson? | select(.msg == "Conditional write outcome unknown; fencing its intent" and .key == $k) | .epoch'); do
+            if cat "$logs"/host-*.log | jq -Rr --arg e "$epoch" \
+                'fromjson? | select((.msg == "Conditional write outcome decided by its fence" or .msg == "Reaper settled intent") and .epoch == $e) | .msg' \
+                | grep -q .; then
+                found="$key epoch $epoch"
+                break 2
+            fi
+        done
+    done 3< "$writes"
+    cs_check "$([ -n "$found" ] && echo true || echo false)" \
+        "leader round: ${found:-no write} through a surviving gate logged an unknown outcome and its settlement (inconclusive when none)"
+}
+
+# --- Phase: held abort ---
+# cs_keys_off_host prints count keys under prefix whose placement puts no owner
+# shard on host.
+cs_keys_off_host() {
+    local prefix="$1" host="$2" count="$3" i=0 found=0 key
+    while [ "$found" -lt "$count" ] && [ "$i" -lt 256 ]; do
+        i=$(( i + 1 ))
+        key="$(printf '%s-%03d.bin' "$prefix" "$i")"
+        if "$SHARD_PROBE" -config "$CS_CONFIG" -bucket "$CS_PLAIN" -key "$key" \
+            | awk -v h="host=$host" '$2 != "role=handoff" { n++; if ($4 == h) f = 1 } END { exit !(n > 0 && !f) }'; then
+            echo "$key"
+            found=$(( found + 1 ))
+        fi
+    done
+}
+
+# cs_held_pending prints the epoch of each pending intent of the given keys
+# in a listing.
+cs_held_pending() {
+    grep '^intent state=pending ' <<< "$1" | grep -F -f <(sed 's/^/ key=/; s/$/ /' <<< "$2") \
+        | grep -oE ' epoch=[0-9a-f]{16}' | cut -d= -f2 | sort || true
+}
+
+# The lines a gate logs on its way to settling a conditional write itself.
+CS_WRITER_SETTLES='["Conditional write refused by meta",
+ "Conditional write: shard distribution failed",
+ "Conditional write outcome unknown; fencing its intent",
+ "Conditional write outcome decided by its fence",
+ "Conditional write left undecided for the reaper",
+ "Conditional write commit unanswered; the intent stays for the reaper",
+ "Conditional write abort unconfirmed; the intent stays for the reaper",
+ "Displaced generation release failed; the intent stays for the reaper",
+ "Settled intent not deleted; the reaper will",
+ "A newer write overtook this one"]'
+
+# cs_held_abort leaves held shards behind intents that only the reaper can
+# settle. The leader's host holds no shard of these keys and is frozen once
+# their intents are written; the writing gate's host is killed after both
+# bodies are sent, while a read from the leader alone still shows them pending.
+cs_held_abort() {
+    local leader gate_host gate dir="$CS_DIR/held" writes="$CS_DIR/held-writes.txt"
+    local kind key seed_etag pids=() p n deadline listing round_keys leader_pid
+    local others=() replicas new_leader="" sent last_sent node dump epoch held_seen=0 status etag
+    local settled_aborted=0 log_lines gate_log settles answered=0 epochs confirmed
+
+    leader="$(cs_role_host leader)" || fail "conditional: no meta leader for the held abort phase"
+    gate_host="$(parse_hosts "$CS_CONFIG" | awk -v h="$leader" '$1 != h && $3 != "" { print $1; exit }')"
+    gate="$(gate_of "$CS_CONFIG" "$gate_host")"
+    gate_log="$PREDA_DIR/$CS_CLUSTER/logs/host-$gate_host.log"
+    leader_pid="$(cat "$PREDA_DIR/$CS_CLUSTER/pids/host-$leader.pid")"
+    mapfile -t others < <(meta_nodes "$CS_CONFIG" | awk -v h="$leader" '$1 != h { print $2 }')
+    replicas="$(IFS=,; echo "${others[*]}")"
+    log "conditional: held abort phase freezes leader host $leader and kills host $gate_host, gate $gate"
+    mkdir -p "$dir" "$CS_OUT/stores"
+    : > "$writes"
+    while read -r key; do echo "create $key" >> "$writes"; done < <(cs_keys_off_host held-create "$leader" 1)
+    while read -r key; do echo "overwrite $key" >> "$writes"; done < <(cs_keys_off_host held-over "$leader" 1)
+    [ "$(grep -c . "$writes")" -eq 2 ] || fail "conditional: too few keys place no shard on host $leader"
+    round_keys="$(awk '{ print $2 }' "$writes")"
+
+    while read -r kind key <&3; do
+        [ "$kind" = overwrite ] || continue
+        openssl rand -out "$dir/seed-$key" 131072
+        cs_race "$dir/seed-$key.race" "$CS_PLAIN" "$key" "$gate" "$dir/seed-$key" 0 'If-None-Match: *'
+        read -r status etag _ <<< "$(cs_answer "$dir/seed-$key.race")"
+        cs_check "$([ "$status" = 200 ] && [ "$etag" = "$(cs_etag_of "$dir/seed-$key")" ] && echo true || echo false)" \
+            "held abort phase: seed of $key answered ${status:-nothing} before the fault, want 200"
+        echo "$key" > "$CS_DIR/held-seed.txt"
+    done 3< "$writes"
+
+    log_lines="$(wc -l < "$gate_log")"
+    while read -r kind key <&3; do
+        openssl rand -out "$dir/$key" 262144
+        if [ "$kind" = create ]; then
+            cs_race "$dir/$key.race" "$CS_PLAIN" "$key" "$gate" "$dir/$key" "$CS_PACE" 'If-None-Match: *' &
+        else
+            seed_etag="$(cs_etag_of "$dir/seed-$key")"
+            cs_race "$dir/$key.race" "$CS_PLAIN" "$key" "$gate" "$dir/$key" "$CS_PACE" "If-Match: \"$seed_etag\"" &
+        fi
+        pids+=("$!")
+    done 3< "$writes"
+
+    # Every intent is written before its body moves, so the freeze waits for
+    # both and still lands while the bodies are sending.
+    n=0
+    listing=""
+    deadline=$(( $(date +%s) + CS_PACE ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        listing="$(cs_listing || true)"
+        n="$(cs_held_pending "$listing" "$round_keys" | grep -c . || true)"
+        [ "$n" -ge 2 ] && break
+        sleep 0.2
+    done
+    printf '%s\n' "$listing" > "$CS_OUT/intents-held-before-freeze.txt"
+    [ "$n" -ge 2 ] || fail "conditional: held abort phase saw $n of 2 pending intents before the bodies ended"
+    epochs="$(cs_held_pending "$listing" "$round_keys")"
+    kill -STOP "$leader_pid"
+    log "conditional: leader host $leader frozen with 2 pending intents"
+
+    # A new leader at a higher term means the frozen one cannot commit a
+    # publication it holds once it thaws.
+    deadline=$(( $(date +%s) + 30 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        new_leader="$("$META_PROBE" -config "$CS_CONFIG" -ca "$CA_FILE" "${others[@]}" 2>/dev/null \
+            | awk '/is_leader=true/ { sub(/^node=/, "", $1); print $1; exit }' || true)"
+        [ -n "$new_leader" ] && break
+        sleep 0.5
+    done
+    [ -n "$new_leader" ] || fail "conditional: no replica took over from frozen host $leader"
+    log "conditional: meta node $new_leader leads while host $leader is frozen"
+
+    deadline=$(( $(date +%s) + CS_PACE + 10 ))
+    sent=0
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        sent="$(cat "$dir"/held-*.bin.race 2>/dev/null | grep -c '^sent ' || true)"
+        [ "$sent" -ge 2 ] && break
+        sleep 0.2
+    done
+    [ "$sent" -ge 2 ] || fail "conditional: held abort phase sent $sent of 2 bodies"
+    last_sent="$(cat "$dir"/held-*.bin.race | awk '/^sent / { sub(/^sent_ms=/, "", $3); if ($3 > m) m = $3 } END { print m }')"
+    while [ "$(date +%s%3N)" -lt $(( last_sent + 2000 )) ]; do sleep 0.1; done
+
+    # Pending at the leader at the crash means no gate or reaper has settled
+    # either write yet.
+    listing="$("$TOMB_PROBE" -config "$CS_CONFIG" -ca "$CA_FILE" -timeout 5s -leader -replicas "$replicas" \
+        2>>"$CS_DIR/probe-errors.txt" || true)"
+    printf '%s\n' "$listing" > "$CS_OUT/intents-held-at-crash.txt"
+    confirmed="$(cs_held_pending "$listing" "$round_keys")"
+    NODE_MODE=conditional
+    kill_host "$CS_CLUSTER" "$gate_host"
+    for p in "${pids[@]}"; do wait "$p" || true; done
+    cs_check "$([ -n "$confirmed" ] && [ "$confirmed" = "$epochs" ] && echo true || echo false)" \
+        "held abort phase: the leader confirms $(grep -c . <<< "$confirmed" || true) of 2 intents pending at the crash"
+    echo "$epochs" > "$CS_DIR/held-epochs.txt"
+
+    while read -r kind key <&3; do
+        read -r status _ <<< "$(cs_answer "$dir/$key.race")"
+        [ "$status" = none ] || answered=$(( answered + 1 ))
+    done 3< "$writes"
+    settles="$(tail -n +"$(( log_lines + 1 ))" "$gate_log" \
+        | jq -Rr --argjson m "$CS_WRITER_SETTLES" 'fromjson? | select(.msg as $x | $m | index($x)) | .msg' | grep -c . || true)"
+    cs_check "$([ "$answered" -eq 0 ] && [ "$settles" -eq 0 ] && echo true || echo false)" \
+        "held abort phase: the writing gate answered $answered write(s) and logged $settles settling line(s) before the kill, want 0 and 0"
+
+    # The killed host owns a shard of each write, so a copy of its store shows
+    # whether each one left a held shard before any reaper could run.
+    node="$(cs_blob_nodes "$CS_CONFIG" | awk -v h="$gate_host" '$1 == h { print $2 }')"
+    dump="$CS_OUT/stores/held-blob-node-$node.dump"
+    rm -rf "$dir/db-copy"
+    cp -a "$PREDA_DIR/$CS_CLUSTER/host-$gate_host/node-$node/db" "$dir/db-copy"
+    "$BADGER_PROBE" -mode blob -replay "$dir/db-copy" > "$dump" 2>>"$CS_DIR/probe-errors.txt" \
+        || fail "conditional: a copy of the blob store of node $node could not be dumped"
+    rm -rf "$dir/db-copy"
+    for epoch in $epochs; do
+        if grep -qE "^prep .* epoch=$epoch .*held$" "$dump"; then held_seen=$(( held_seen + 1 )); fi
+    done
+    cs_check "$([ "$held_seen" -eq 2 ] && echo true || echo false)" \
+        "held abort phase: blob node $node holds a held shard for $held_seen of 2 pending intents before the reaper ran"
+
+    kill -CONT "$leader_pid"
+    log "conditional: leader host $leader thawed"
+    start_host "$CS_CLUSTER" "$gate_host"
+    cs_wait_ready "after the held abort phase"
+    cs_settle "the held abort phase"
+
+    for epoch in $epochs; do
+        if cat "$PREDA_DIR/$CS_CLUSTER"/logs/host-*.log | jq -Rr --arg e "$epoch" \
+            'fromjson? | select(.msg == "Reaper settled intent" and .epoch == $e and .state == "aborted") | .msg' | grep -q .; then
+            settled_aborted=$(( settled_aborted + 1 ))
+        fi
+    done
+    cs_check "$([ "$settled_aborted" -eq 2 ] && echo true || echo false)" \
+        "held abort phase: the reaper settled $settled_aborted of 2 intents as aborted"
+
+    while read -r kind key <&3; do
+        read -r status _ <<< "$(cs_answer "$dir/$key.race")"
+        cp "$dir/$key.race" "$CS_OUT/held-$key.race"
+        log "conditional: held abort phase $kind $key answered ${status:-nothing}"
+        case "$kind" in
+            create) cs_expect absent "$CS_PLAIN" "$key" - - - - ;;
+            overwrite) cs_expect exact "$CS_PLAIN" "$key" "$dir/seed-$key" "$(cs_etag_of "$dir/seed-$key")" - - ;;
+        esac
+    done 3< "$writes"
+}
+
+# cs_held_store_check reads the stopped-store dumps for the held abort phase.
+# A read can return the seed with one shard lost, so each owner position must
+# still hold the seed generation, and no shard row may keep an aborted epoch.
+cs_held_store_check() {
+    local key hash epoch seed_epoch="" got dump shard node index found positions=0 rows=0 ok=true
+    key="$(cat "$CS_DIR/held-seed.txt")"
+    hash="$(printf '%s' "$CS_PLAIN/$key" | sha256sum | awk '{ print $1 }')"
+    for dump in "$CS_OUT"/stores/meta-node-*.dump; do
+        got="$(cs_record_epoch "$hash" "$dump")"
+        [ -n "$seed_epoch" ] || seed_epoch="$got"
+        [ "$got" = "$seed_epoch" ] || ok=false
+    done
+    [ -n "$seed_epoch" ] || ok=false
+    found=0
+    while read -r shard _ node _; do
+        positions=$(( positions + 1 ))
+        index="${shard#shard=}"
+        node="${node#node=}"
+        if grep -qE "^shard +key=${hash:0:16}\.\. index=$index +epoch=$seed_epoch " "$CS_OUT/stores/blob-node-$node.dump"; then
+            found=$(( found + 1 ))
+        else
+            ok=false
+        fi
+    done < <("$SHARD_PROBE" -config "$CS_CONFIG" -bucket "$CS_PLAIN" -key "$key" | awk '$2 != "role=handoff"')
+    cs_check "$([ "$ok" = true ] && [ "$positions" -gt 0 ] && [ "$found" -eq "$positions" ] && echo true || echo false)" \
+        "held abort phase: the seed of $key keeps epoch ${seed_epoch:-none} on $found of $positions owner positions"
+
+    while read -r epoch; do
+        [ -n "$epoch" ] || continue
+        rows=$(( rows + $(cat "$CS_OUT"/stores/blob-node-*.dump | grep -cE "^(shard|retain|prep|defer) .* epoch=$epoch " || true) ))
+    done < "$CS_DIR/held-epochs.txt"
+    cs_check "$([ "$rows" -eq 0 ] && echo true || echo false)" \
+        "held abort phase: $rows shard row(s) remain at an aborted epoch, want 0"
+}
+
+# --- Phase: store check ---
+cs_blob_nodes() {
+    awk '
+    function endnode() { if (sect == "node" && role == "blob" && nid != "") print hid, nid; role = ""; nid = "" }
+    function num(s)    { sub(/^[^=]*=[[:space:]]*/, "", s); gsub(/[[:space:]]/, "", s); return s }
+    function str(s)    { sub(/^[^=]*=[[:space:]]*"/, "", s); sub(/".*$/, "", s); return s }
+    /^[[:space:]]*#/                  { next }
+    /^[[:space:]]*\[\[host\]\]/       { endnode(); sect = "host"; next }
+    /^[[:space:]]*\[\[host\.node\]\]/ { endnode(); sect = "node"; next }
+    /^[[:space:]]*\[/                 { endnode(); sect = "other"; next }
+    sect == "host" && /^[[:space:]]*id[[:space:]]*=/   { hid = num($0) }
+    sect == "node" && /^[[:space:]]*id[[:space:]]*=/   { nid = num($0) }
+    sect == "node" && /^[[:space:]]*role[[:space:]]*=/ { role = str($0) }
+    END { endnode() }
+    ' "$1"
+}
+
+# cs_record_epoch prints the epoch of the placement record of a full hash in
+# one meta dump. Records of version 2 and later print as a hex preview.
+cs_record_epoch() {
+    awk -v k="objects/<$1>" '$1 == k {
+        if (match($0, / epoch=[0-9a-f]+/)) { print substr($0, RSTART + 7, RLENGTH - 7); exit }
+        p = $NF
+        if (substr(p, 1, 2) == "00" && substr(p, 3, 2) ~ /^0[1-4]$/) { print substr(p, 23, 16); exit }
+    }' "$2"
+}
+
+# cs_store_check reads every stopped store. It writes "host key" to $1 for
+# each deferred handoff row that a record names, which a readback must waive.
+cs_store_check() {
+    local candidates="$1" host node dump rows=0 held deferred hashes="$CS_DIR/hashes.txt" line hash16 index epoch key
+    local placed owner handoff full named meta_dump
+    mkdir -p "$CS_OUT/stores"
+    : > "$candidates"
+    while read -r host node <&3; do
+        dump="$CS_OUT/stores/meta-node-$node.dump"
+        "$BADGER_PROBE" -mode meta "$PREDA_DIR/$CS_CLUSTER/host-$host/node-$node/badger" > "$dump" 2>>"$CS_DIR/probe-errors.txt" \
+            || fail "conditional: the meta store of node $node could not be dumped"
+        rows=$(( rows + $(grep -c '^intents/' "$dump" || true) ))
+    done 3< <(meta_nodes "$CS_CONFIG")
+    cs_check "$([ "$rows" -eq 0 ] && echo true || echo false)" \
+        "the stopped meta stores hold $rows intent row(s), want 0"
+
+    awk '{ print $3 }' "$CS_EXPECT" | sort -u | while read -r key; do
+        printf '%s %s\n' "$(printf '%s' "$CS_PLAIN/$key" | sha256sum | awk '{ print $1 }')" "$key"
+    done > "$hashes"
+
+    while read -r host node <&3; do
+        dump="$CS_OUT/stores/blob-node-$node.dump"
+        "$BADGER_PROBE" -mode blob "$PREDA_DIR/$CS_CLUSTER/host-$host/node-$node/db" > "$dump" 2>>"$CS_DIR/probe-errors.txt" \
+            || fail "conditional: the blob store of node $node could not be dumped"
+        held="$(grep -c '^prep .* held$' "$dump" || true)"
+        cs_check "$([ "$held" -eq 0 ] && echo true || echo false)" \
+            "blob node $node holds $held held prepared row(s), want 0"
+        deferred="$(grep '^defer ' "$dump" || true)"
+        [ -n "$deferred" ] || continue
+        while read -r line; do
+            hash16="$(grep -oE 'key=[0-9a-f]{16}' <<< "$line" | cut -d= -f2 || true)"
+            index="$(grep -oE ' index=[0-9]+' <<< "$line" | cut -d= -f2 || true)"
+            epoch="$(grep -oE ' epoch=[0-9a-f]{16}' <<< "$line" | cut -d= -f2 || true)"
+            full="$(awk -v h="$hash16" 'substr($1, 1, 16) == h { print $1; exit }' "$hashes")"
+            key="$(awk -v h="$hash16" 'substr($1, 1, 16) == h { print $2; exit }' "$hashes")"
+            if [ -z "$key" ]; then
+                cs_check false "blob node $node holds a deferred row of no write of this run: $line"
+                continue
+            fi
+            placed="$("$SHARD_PROBE" -config "$CS_CONFIG" -bucket "$CS_PLAIN" -key "$key")"
+            owner="$(awk -v s="shard=$index" '$1 == s && $2 != "role=handoff" { sub(/^node=/, "", $3); print $3 }' <<< "$placed")"
+            handoff="$(awk '$2 == "role=handoff" { sub(/^node=/, "", $3); print $3 }' <<< "$placed")"
+            if [ "$node" = "$owner" ]; then
+                cs_check false "blob node $node holds a deferred row of $key on the record's owner: $line"
+                continue
+            fi
+            named=false
+            for meta_dump in "$CS_OUT"/stores/meta-node-*.dump; do
+                [ "$(cs_record_epoch "$full" "$meta_dump")" = "$epoch" ] && named=true
+            done
+            if [ "$node" = "$handoff" ] && [ "$named" = true ]; then
+                log "conditional: blob node $node holds a deferred handoff row of $key at epoch $epoch that its record names; it is waived only if $key reads back with host $host stopped"
+                echo "$host $key" >> "$candidates"
+            else
+                cs_check false "blob node $node holds a deferred handoff row of $key that no record names at epoch $epoch: $line"
+            fi
+        done <<< "$deferred"
+    done 3< <(cs_blob_nodes "$CS_CONFIG")
+}
+
+# cs_waive reads each named write through a surviving gate while its holder's
+# host is stopped, so the read uses owner positions alone.
+cs_waive() {
+    local candidates="$1" holder key gate rule bucket body_a etag_a body_b etag_b state waived=0 holders
+    holders="$(awk '{ print $1 }' <<< "$candidates" | sort -u)"
+    while read -r holder <&4; do
+        cs_start_hosts "$holder"
+        cs_wait_ready "with host $holder stopped" "$holder"
+        gate="$(survivor_gate "$CS_CONFIG" "$holder")"
+        while read -r key <&5; do
+            read -r rule bucket _ body_a etag_a body_b etag_b \
+                <<< "$(awk -v k="$key" -v b="$CS_PLAIN" '$2 == b && $3 == k' "$CS_EXPECT" | head -1)"
+            state="$(cs_state "$gate" "$CS_PLAIN" "$key" "$body_a" "$etag_a" "$body_b" "$etag_b")"
+            case "$state" in
+                a|b)
+                    waived=$(( waived + 1 ))
+                    cs_check true "$key reads back with its body and ETag through $gate with handoff holder host $holder stopped, so its deferred handoff row is waived" ;;
+                *)
+                    cs_check false "$key reads $state through $gate with handoff holder host $holder stopped, so its deferred handoff row is not waived" ;;
+            esac
+        done 5< <(awk -v h="$holder" '$1 == h { print $2 }' <<< "$candidates" | sort -u)
+        cs_stop_hosts
+    done 4<<< "$holders"
+    log "conditional: waived $waived deferred handoff row(s)"
+}
+
+run_conditional() {
+    local started candidates
+    started="$(date +%s)"
+    NODE_MODE=conditional
+    BADGER_PROBE="$WORK_DIR/badgerdump"
+    go build -o "$BADGER_PROBE" "$REPO_DIR/scripts/bench/badgerdump"
+    TOMB_PROBE="$WORK_DIR/tombstones"
+    go build -o "$TOMB_PROBE" "$REPO_DIR/scripts/bench/tombstones"
+    RACE_PROBE="$WORK_DIR/racedput"
+    go build -o "$RACE_PROBE" "$REPO_DIR/scripts/bench/racedput"
+    CAS_PROBE="$WORK_DIR/casloop"
+    go build -o "$CAS_PROBE" "$REPO_DIR/scripts/bench/casloop"
+    command -v jq >/dev/null || fail "conditional: jq is required"
+
+    mkdir -p "$CS_DIR" "$CS_OUT"
+    : > "$CS_EXPECT"
+    render_conditional_profile
+    log "conditional: starting $CS_CLUSTER"
+    "$SCRIPTS_DIR/start.sh" -w "$CS_CLUSTER"
+    cs_wait_ready "at start"
+    mapfile -t CS_GATES < <(gate_endpoints "$CS_CONFIG" | sed 's#^#https://#')
+
+    aws_s3 "${CS_GATES[0]}" s3 mb "s3://$CS_PLAIN" >/dev/null
+    aws_s3 "${CS_GATES[0]}" s3 mb "s3://$CS_ENABLED" >/dev/null
+    aws_s3 "${CS_GATES[0]}" s3api put-bucket-versioning --bucket "$CS_ENABLED" \
+        --versioning-configuration Status=Enabled
+    aws_s3 "${CS_GATES[0]}" s3 mb "s3://$CS_SUSPENDED" >/dev/null
+    aws_s3 "${CS_GATES[0]}" s3api put-bucket-versioning --bucket "$CS_SUSPENDED" \
+        --versioning-configuration Status=Enabled
+    aws_s3 "${CS_GATES[0]}" s3api put-bucket-versioning --bucket "$CS_SUSPENDED" \
+        --versioning-configuration Status=Suspended
+
+    cs_create_race
+    cs_cas
+    cs_settle "the phases with no fault"
+
+    cs_crash_round follower
+    cs_crash_round leader
+    cs_held_abort
+
+    cs_save_logs running
+    log "conditional: stopping every node for the store check"
+    cs_stop_hosts
+    candidates="$CS_DIR/waive.txt"
+    cs_store_check "$candidates"
+    cs_held_store_check
+    if [ -s "$candidates" ]; then
+        cs_waive "$(cat "$candidates")"
+    fi
+
+    cs_start_hosts
+    cs_wait_ready "after the store check"
+    cs_readback "after every node restarted" "${CS_GATES[@]}"
+
+    cs_save_logs final
+    stop_clusters
+    cp "$CS_EXPECT" "$CS_OUT/expect.txt"
+    if [ "$CS_FAILURES" -eq 0 ]; then
+        log "conditional: passed $CS_CASES assertions in $(( $(date +%s) - started ))s"
+    else
+        log "conditional: FAILED $CS_FAILURES of $CS_CASES assertions in $(( $(date +%s) - started ))s"
+    fi
+}
+
+if [ "$SCENARIO" = conditional ]; then
+    run_conditional
+    echo "Stress results: $RUN_DIR"
+    [ "$CS_FAILURES" -eq 0 ] \
+        || fail "conditional failed $CS_FAILURES of $CS_CASES assertions"
+    exit 0
+fi
 
 # --- Scenario: large-object ---
 #

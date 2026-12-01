@@ -20,4 +20,10 @@ const (
 	TableObjectVersions = "objectversions" // Object versions (bucket/key -> version records)
 	TableMultipart      = "multipart"      // Multipart upload metadata (uploadID -> metadata)
 	TableParts          = "parts"          // Part metadata (uploadID:partNumber -> part info)
+	// TableIntents holds one row per conditional write in flight, keyed by
+	// object hash and write epoch, naming every node that can hold its shards.
+	TableIntents = "intents" // Write intents (hash+epoch -> intent)
+	// TableEpochCeiling holds one row per gate node: the highest millisecond
+	// its minter may issue an epoch at. Only that gate writes its row.
+	TableEpochCeiling = "epochceiling" // Epoch ceilings (gate node -> ms)
 )

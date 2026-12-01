@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/gob"
+	"math"
 	"strings"
 	"testing"
 
+	"github.com/mulgadc/predastore/internal/gate/handlers"
 	"github.com/mulgadc/predastore/internal/gate/model"
 )
 
@@ -201,5 +204,111 @@ func TestPreviewTruncatesALongValue(t *testing.T) {
 	}
 	if got := preview([]byte{0xab}); got != "ab" {
 		t.Errorf("preview() = %q, want the whole value", got)
+	}
+}
+
+func generationKey(prefix byte, hash [32]byte, index uint32, epoch uint64) []byte {
+	k := append([]byte{prefix}, shardKey(hash, index)...)
+	return binary.BigEndian.AppendUint64(k, epoch)
+}
+
+// A retained row still holds a superseded shard, so it is reported with the
+// epoch its key names: a reclaim check that missed it would pass on bytes
+// that are still on disk.
+func TestFormatBlobDecodesGenerationRows(t *testing.T) {
+	hash := model.ObjectHash("demo", "sample1.json")
+	v := append(indexValue(2, 64, 128, 100, 0x00000000000000aa), make([]byte, 8)...)
+	binary.BigEndian.PutUint64(v[indexValueSize:], 7)
+	released := make([]byte, releasedValueSize)
+	binary.BigEndian.PutUint64(released, 99)
+
+	for _, c := range []struct {
+		name string
+		k, v []byte
+		want []string
+	}{
+		{"retained", generationKey(retainedPrefix, hash, 3, 0xaa), v,
+			[]string{"retain", "key=f8c152e3aab9f63a..", "index=3", "epoch=00000000000000aa", "stamp=7"}},
+		{"prepared", generationKey(preparedPrefix, hash, 1, 0xaa), v,
+			[]string{"prep", "index=1", "epoch=00000000000000aa", "stamp=7"}},
+		{"released", generationKey(releasedPrefix, hash, 2, 0xbb), released,
+			[]string{"release", "key=f8c152e3aab9f63a..", "index=2", "epoch=00000000000000bb", "at=99"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := formatBlob(c.k, c.v)
+			for _, want := range c.want {
+				if !strings.Contains(got, want) {
+					t.Errorf("formatBlob() = %q, want it to contain %q", got, want)
+				}
+			}
+		})
+	}
+}
+
+// The conditional scenario fails on a held prepared row or a deferred row on
+// an owner, so each must be told apart from a prepared or retained row that
+// only shares its stamp.
+func TestFormatBlobMarksHeldAndDeferredRows(t *testing.T) {
+	hash := model.ObjectHash("demo", "sample1.json")
+	held := append(indexValue(2, 64, 128, 100, 0xaa), make([]byte, 8)...)
+	binary.BigEndian.PutUint64(held[indexValueSize:], math.MaxInt64)
+	aged := append(indexValue(2, 64, 128, 100, 0xaa), make([]byte, 8)...)
+	binary.BigEndian.PutUint64(aged[indexValueSize:], 7)
+	object := append(append([]byte(nil), aged...), make([]byte, 1+18)...)
+	object[preparedValueSize] = 1
+
+	for _, c := range []struct {
+		name      string
+		k, v      []byte
+		prefix    string
+		held      bool
+		wantStamp string
+	}{
+		{"held prepared", generationKey(preparedPrefix, hash, 1, 0xaa), held, "prep", true, "stamp=9223372036854775807"},
+		{"unheld prepared", generationKey(preparedPrefix, hash, 1, 0xaa), aged, "prep", false, "stamp=7"},
+		{"retained", generationKey(retainedPrefix, hash, 1, 0xaa), held, "retain", false, "stamp=9223372036854775807"},
+		{"deferred", generationKey(deferredPrefix, hash, 2, 0xaa), held, "defer", false, "stamp=9223372036854775807"},
+		{"deferred object", generationKey(deferredPrefix, hash, 2, 0xaa), object, "defer", false, "stamp=7"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := formatBlob(c.k, c.v)
+			if !strings.HasPrefix(got, c.prefix) {
+				t.Errorf("formatBlob() = %q, want a %s row", got, c.prefix)
+			}
+			if !strings.Contains(got, c.wantStamp) || !strings.Contains(got, "epoch=00000000000000aa") {
+				t.Errorf("formatBlob() = %q, want %s and the epoch", got, c.wantStamp)
+			}
+			if strings.HasSuffix(got, " held") != c.held {
+				t.Errorf("formatBlob() = %q, held marker want %t", got, c.held)
+			}
+		})
+	}
+}
+
+func gobInfo(t *testing.T, info any) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(info); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// A tombstone row is reported with the epoch it owes, from either prefix, and
+// one that does not decode says so rather than read as epoch zero.
+func TestFormatMetaDecodesTombstones(t *testing.T) {
+	info := handlers.DeletedObjectInfo{Bucket: "b", Key: "doomed.bin", WriteEpoch: 0x1234}
+	hash := model.ObjectHash("b", "doomed.bin")
+	legacy := []byte(handlers.TableKey(model.TableObjects, handlers.DeletedObjectPrefix+"x/b/doomed.bin"))
+	scoped := []byte(handlers.TableKey(model.TableObjects, handlers.DeletedObjectKey("b", "doomed.bin", hash, 0x1234)))
+	for _, k := range [][]byte{legacy, scoped} {
+		got := formatMeta(k, gobInfo(t, info))
+		if !strings.Contains(got, "tombstone bucket=b key=doomed.bin epoch=0000000000001234") {
+			t.Errorf("formatMeta(%s) = %q, want the decoded tombstone", k, got)
+		}
+	}
+	got := formatMeta(legacy, []byte("not gob"))
+	if !strings.Contains(got, "tombstone undecodable") || strings.Contains(got, "epoch=") {
+		t.Errorf("formatMeta() = %q, want an undecodable tombstone", got)
 	}
 }

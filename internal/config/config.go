@@ -206,9 +206,9 @@ type Repair struct {
 // no local blob node still runs none, because there is nothing for it to own.
 func (r Repair) IsEnabled() bool { return r.Enabled == nil || *r.Enabled }
 
-// Reaper tunes the background sweep that reclaims the shards a delete leaves
-// tombstoned. It is on by default: a delete no longer removes its shards
-// inline, so without this sweep running they are never reclaimed at all.
+// Reaper tunes the background sweep that reclaims the shards a failed delete
+// leaves and settles the write intents a conditional PutObject leaves. It is
+// on by default; when it is off, conditional PutObject answers 501.
 type Reaper struct {
 	Enabled *bool `toml:"enabled"`
 
@@ -218,10 +218,14 @@ type Reaper struct {
 	Workers         int `toml:"workers"`
 	PageSize        int `toml:"page_size"`
 	IntervalSeconds int `toml:"interval_seconds"`
+
+	// IntentMaxAgeSeconds is how old a pending write intent must be before
+	// the sweep fences it. Zero defaults to one hour.
+	IntentMaxAgeSeconds int `toml:"intent_max_age_seconds"`
 }
 
-// IsEnabled reports whether the sweep should run. Absent means on; a host with
-// no local blob node still runs none, because there is nothing for it to own.
+// IsEnabled reports whether the sweep should run. Absent means on. Every gate
+// settles intents; only a gate with a local blob node reclaims tombstones.
 func (r Reaper) IsEnabled() bool { return r.Enabled == nil || *r.Enabled }
 
 // Compaction tunes the shard store's background compactor. A zero interval
@@ -542,8 +546,8 @@ func (c *Config) validateTopology() error {
 				}
 			}
 			if n.Role == RoleGate {
-				// A gate keeps nothing on disk, so a data_dir on one is a
-				// misunderstanding rather than something to ignore.
+				// A gate keeps only its epoch ceiling file, under the host
+				// root, so a data_dir on one is refused rather than ignored.
 				if n.DataDir != "" {
 					return fmt.Errorf("gate node %d must not set data_dir", n.ID)
 				}

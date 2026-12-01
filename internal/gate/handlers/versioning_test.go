@@ -479,14 +479,13 @@ func TestListObjectVersionsPagesEveryKey(t *testing.T) {
 func TestVersionIndexKeysSortNewestFirstWithinAMillisecond(t *testing.T) {
 	t.Parallel()
 
-	minter, err := NewEpochMinter(1)
-	require.NoError(t, err)
+	minter := mustEpochs(1)
 	frozen := time.Date(2026, 9, 17, 12, 0, 0, 0, time.UTC)
 	minter.now = func() time.Time { return frozen }
 
 	keys := make([]string, 4)
 	for i := range keys {
-		epoch, err := minter.Next()
+		epoch, err := minter.Next(t.Context())
 		require.NoError(t, err)
 		require.Equal(t, frozen, EpochTime(epoch), "the clock did not move, so neither may the timestamp")
 		keys[i] = versionIndexKey("bucket", "doc", epoch, "id")

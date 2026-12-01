@@ -16,3 +16,5 @@ PASS|stale-shard
 PASS|object-sizes
 PASS|acked-readback
 PASS|freeze
+PASS|conditional
+PASS|upgrade

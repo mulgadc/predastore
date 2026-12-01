@@ -202,8 +202,9 @@ func gateConfig(
 	c *Config, host HostConfig, n NodeConfig, mc gate.MetaClient, bc gate.BlobClient,
 ) gate.Config {
 	return gate.Config{
-		Region: c.Region,
-		NodeID: n.ID,
+		Region:   c.Region,
+		NodeID:   n.ID,
+		EpochDir: config.NodeDataDir(host, n),
 		RS: gate.RS{
 			Data: c.RS.Data, Parity: c.RS.Parity,
 			DegradedWrites: c.RS.DegradedWritesEnabled(), HintedHandoff: c.RS.HintedHandoffEnabled(),
@@ -227,14 +228,16 @@ func gateConfig(
 			Interval: time.Duration(c.Repair.IntervalSeconds) * time.Second,
 		},
 
-		// Reaper has no ownership scoping: every gate that runs repair also
-		// runs it, and a tombstone racing two gates costs redundant RPCs and
-		// nothing else.
+		// Reaper has no ownership scoping: every gate settles intents, every
+		// gate with a local blob node reclaims tombstones, and a row racing two
+		// gates costs redundant RPCs and nothing else.
 		Reaper: gate.ReaperConfig{
 			Enabled:  c.Reaper.IsEnabled(),
 			Workers:  c.Reaper.Workers,
 			PageSize: c.Reaper.PageSize,
 			Interval: time.Duration(c.Reaper.IntervalSeconds) * time.Second,
+
+			IntentMaxAge: time.Duration(c.Reaper.IntentMaxAgeSeconds) * time.Second,
 		},
 
 		Addr:         config.NodeBindAddr(host, n),

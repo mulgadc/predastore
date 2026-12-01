@@ -110,9 +110,9 @@ func CopyObject(mc MetaClient, bc BlobClient, ring *placement.Ring, cache *Bucke
 		}
 		destHash := destTarget.hash
 
-		place, err := placeShards(ring, cfg, destHash, srcSize)
+		place, err := placeShards(ctx, ring, cfg, destHash, srcSize)
 		if err != nil {
-			HandleError(w, r, model.NewS3Error(model.ErrInternalError, err.Error(), 500))
+			HandleError(w, r, epochError(err, err.Error()))
 			return
 		}
 

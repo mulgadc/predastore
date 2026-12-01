@@ -405,7 +405,7 @@ var _ BlobClient = (*fakeBlob)(nil)
 // is the one the shards carry, so it is what a read has to name — deriving a
 // second one would mint a different epoch and match nothing.
 func (f writeFixture) write(ctx context.Context, objectHash [32]byte, body io.Reader, size int64) (ObjectToShardNodes, writeResult, error) {
-	place, err := placeShards(f.ring, f.cfg, objectHash, size)
+	place, err := placeShards(context.Background(), f.ring, f.cfg, objectHash, size)
 	if err != nil {
 		return place, writeResult{}, err
 	}
@@ -566,7 +566,7 @@ func TestWriteObjectSingleShardReportsPoolPressure(t *testing.T) {
 
 	nearFull := &nearFullBlob{fakeBlob: f.bc}
 	objectHash := model.ObjectHash("b", "k")
-	place, err := placeShards(f.ring, f.cfg, objectHash, 7)
+	place, err := placeShards(context.Background(), f.ring, f.cfg, objectHash, 7)
 	require.NoError(t, err)
 
 	written, err := writeObject(
@@ -591,7 +591,7 @@ func TestWriteObjectReturnsWhenParityPutAbandonsItsBody(t *testing.T) {
 	body := randomBytes(t, 64*1024)
 
 	objectHash := model.ObjectHash("b", "k")
-	place, err := placeShards(f.ring, f.cfg, objectHash, int64(len(body)))
+	place, err := placeShards(context.Background(), f.ring, f.cfg, objectHash, int64(len(body)))
 	require.NoError(t, err)
 
 	done := make(chan error, 1)
