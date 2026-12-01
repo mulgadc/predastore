@@ -453,8 +453,9 @@ func buildNode(cfg *Config, host HostConfig, n NodeConfig, opts Options, barrier
 	switch n.Role {
 	case RoleGate:
 		// The pool is private: a gate dials but is never dialed, so it has
-		// nothing to share one with.
-		pool = rpc.NewConnPool(n.ID, res)
+		// nothing to share one with. It fails fast only to its blob nodes; its
+		// meta client rotates replicas on its own.
+		pool = rpc.NewConnPool(n.ID, res, rpc.WithFailFastDial(nodeIDs(nodesByRole(cfg, RoleBlob))))
 		cli := rpc.NewClient(pool)
 		metaClient, cerr := meta.NewClient(meta.ClientConfig{
 			Client:   cli,
