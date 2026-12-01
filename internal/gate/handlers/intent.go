@@ -186,6 +186,9 @@ type IntentCommit struct {
 	// Durable counts the shard indexes durable at the write's epoch on some
 	// candidate: published, or overtaken by a generation held behind it.
 	Durable int
+	// Owned counts the indexes durable on their owner. Only these decide a
+	// 200, because restart recovery cannot restore a handoff shard.
+	Owned int
 	// Overtaken counts the commits a newer generation had already beaten.
 	Overtaken int
 	// Complete is true only when every candidate answered its commit and
@@ -204,6 +207,7 @@ func commitAnswered(err error) bool {
 // not answer leaves the result incomplete, and releases wait for a later pass.
 func CommitIntent(ctx context.Context, bc IntentBlob, id IntentID, in Intent) IntentCommit {
 	durable := make([]bool, len(in.Nodes))
+	owned := make([]bool, len(in.Nodes))
 	var (
 		mu                   sync.Mutex
 		overtaken, unsettled int
@@ -214,6 +218,7 @@ func CommitIntent(ctx context.Context, bc IntentBlob, id IntentID, in Intent) In
 		defer mu.Unlock()
 		if err == nil {
 			durable[p.index] = true
+			owned[p.index] = owned[p.index] || p.node == in.Nodes[p.index]
 			if over {
 				overtaken++
 			}
@@ -227,9 +232,12 @@ func CommitIntent(ctx context.Context, bc IntentBlob, id IntentID, in Intent) In
 	})
 
 	result := IntentCommit{Overtaken: overtaken}
-	for _, ok := range durable {
+	for i, ok := range durable {
 		if ok {
 			result.Durable++
+		}
+		if owned[i] {
+			result.Owned++
 		}
 	}
 	if unsettled > 0 {

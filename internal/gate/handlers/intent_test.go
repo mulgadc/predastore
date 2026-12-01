@@ -74,12 +74,13 @@ func TestDecodeIntentRefusesUnknownRows(t *testing.T) {
 }
 
 // intentBlob records what settling sent, and answers each position with the
-// error its operation's map names. The handoff node holds nothing, as when no
-// shard was handed off.
+// error its operation's map names. The handoff node holds only the indexes
+// in handedOff.
 type intentBlob struct {
 	mu                              sync.Mutex
 	commits, aborts, releases       []shardPos
 	commitErr, abortErr, releaseErr map[shardPos]error
+	handedOff                       map[uint32]bool
 }
 
 func (b *intentBlob) answer(errs map[shardPos]error, p shardPos) error {
@@ -101,7 +102,7 @@ func (b *intentBlob) Commit(_ context.Context, node config.NodeID, req blob.Comm
 	if err, ok := b.commitErr[p]; ok {
 		return false, err
 	}
-	if node == 4 {
+	if node == 4 && !b.handedOff[req.Index] {
 		return false, blob.ErrNotPrepared
 	}
 	return false, nil
@@ -137,9 +138,24 @@ func TestCommitIntentReleasesOnlyAfterEveryCandidateAnswered(t *testing.T) {
 
 	got := CommitIntent(t.Context(), bc, id, testIntent())
 
-	assert.Equal(t, IntentCommit{Durable: 2, Complete: true}, got)
+	assert.Equal(t, IntentCommit{Durable: 2, Owned: 2, Complete: true}, got)
 	assert.Equal(t, sortedPos(allCandidates), sortedPos(bc.commits))
 	assert.Equal(t, sortedPos(allCandidates), sortedPos(bc.releases))
+}
+
+// A commit on the handoff node makes its index durable but not owned, so it
+// cannot lift a write to the floor that decides a 200.
+// Verifies: ADR-0003:S7.
+func TestS7_AHandoffCommitIsDurableButNotOwned(t *testing.T) {
+	id := IntentID{Hash: model.ObjectHash("bkt", "lock"), Epoch: 9}
+	bc := &intentBlob{
+		commitErr: map[shardPos]error{{3, 2}: blob.ErrNotPrepared},
+		handedOff: map[uint32]bool{2: true},
+	}
+
+	got := CommitIntent(t.Context(), bc, id, testIntent())
+
+	assert.Equal(t, IntentCommit{Durable: 3, Owned: 2, Complete: true}, got)
 }
 
 // An unreachable candidate keeps the intent and sends no release, because

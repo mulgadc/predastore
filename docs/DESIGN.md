@@ -631,7 +631,8 @@ A conditional write uses a different order:
 4. **Transaction.** The gate sends one `CommandTxn` (`OpMetaTxn`) to the leader.
    It checks the rows the gate evaluated and that the intent is still `pending`, and it writes the placement record, the listing key, the version index row on an Enabled bucket, and the intent as `committed`.
 5. **Commit.** After the transaction applies, the gate commits the shards on every candidate and releases the generation that the write displaced.
-   The response is `200` only when `K` shards are committed at the write's epoch.
+   The response is `200` only when `K` shards are committed at the write's epoch on their owners.
+   A commit on the handoff node does not count toward the floor, because restart recovery cannot restore a handoff shard.
 
 The transaction checks the bucket's versioning row as the gate read it and the bytes of every row that defines the current object, so it applies only to the state that the condition was evaluated against.
 

@@ -56,6 +56,26 @@ type faultyBlob struct {
 	// epoch, so a test can say which generation a write released.
 	released  []blob.ReleaseRequest
 	committed map[uint64]int
+	// readsDown are nodes that answer no read, as a restarted node that lost
+	// its row would.
+	readsDown []config.NodeID
+}
+
+// downForReads makes the named nodes answer no read, replacing any before.
+func (f *faultyBlob) downForReads(nodes ...config.NodeID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readsDown = nodes
+}
+
+func (f *faultyBlob) Get(ctx context.Context, node config.NodeID, req blob.GetRequest) (io.ReadCloser, error) {
+	f.mu.Lock()
+	down := slices.Contains(f.readsDown, node)
+	f.mu.Unlock()
+	if down {
+		return nil, errInjected
+	}
+	return f.BlobClient.Get(ctx, node, req)
 }
 
 func (f *faultyBlob) Release(ctx context.Context, node config.NodeID, req blob.ReleaseRequest) error {

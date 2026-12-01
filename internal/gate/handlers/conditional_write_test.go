@@ -125,6 +125,8 @@ type hookBlob struct {
 	// any body byte.
 	sendFails  map[config.NodeID]bool
 	abortFails map[config.NodeID]bool
+	// commitFails fails a node's commit while the node stays up for reads.
+	commitFails map[config.NodeID]bool
 	// commitGate, when set, holds every commit until it is closed, and
 	// commitReached is closed when the first commit arrives.
 	commitGate    chan struct{}
@@ -175,6 +177,9 @@ func (b *hookBlob) Commit(ctx context.Context, node config.NodeID, req blob.Comm
 	if b.commitGate != nil {
 		b.reachedOnce.Do(func() { close(b.commitReached) })
 		<-b.commitGate
+	}
+	if b.commitFails[node] {
+		return false, errInjected
 	}
 	return b.BlobClient.Commit(ctx, node, req)
 }
@@ -961,6 +966,49 @@ func TestS7_HeldStreamsOpenBeforeTheIntentAndHandoffIsUnheld(t *testing.T) {
 		}
 	}
 	h.requireBody("lock", body1)
+}
+
+// Two owners hold their shards and the third hands off. When one held owner
+// misses its commit, the handoff commit cannot lift the write to its floor,
+// because restart recovery cannot restore a handoff shard: the answer is 500
+// and the write reads back from its owners. When both held owners commit, the
+// write answers 200 with full-width headers and reads back with the handoff
+// holder down.
+// Verifies: ADR-0003:S7.
+func TestS7_OnlyOwnerCommitsLiftAConditionalWriteToItsFloor(t *testing.T) {
+	h := newCondHarness(t, rsProfiles[0])
+
+	hash := model.ObjectHash("bkt", "lock")
+	owners := h.owners(hash)
+	handoff := handoffNode(h.ring, h.cfg, hash)
+	require.NotZero(t, handoff)
+	h.hb.unreachable = map[config.NodeID]bool{owners[2]: true}
+	h.hb.commitFails = map[config.NodeID]bool{owners[1]: true}
+
+	rr := h.condPut("lock", body1, ifNoneMatchAll)
+
+	require.Equal(t, http.StatusInternalServerError, rr.Code, "body: %s", rr.Body.String())
+	h.bc.downForReads(handoff)
+	h.requireBody("lock", body1)
+
+	hash = model.ObjectHash("bkt", "other")
+	owners = h.owners(hash)
+	handoff = handoffNode(h.ring, h.cfg, hash)
+	require.NotZero(t, handoff)
+	h.bc.downForReads()
+	h.hb.unreachable = map[config.NodeID]bool{owners[2]: true}
+	h.hb.commitFails = nil
+
+	rr = h.condPut("other", body2, ifNoneMatchAll)
+
+	require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
+	assert.Equal(t, "1", rr.Header().Get(handoffHeader))
+	assert.Empty(t, rr.Header().Get(degradedWriteHeader))
+	h.bc.downForReads(handoff)
+	got := h.get("other")
+	require.Equal(t, http.StatusOK, got.Code, "get: %s", got.Body.String())
+	assert.Equal(t, body2, got.Body.Bytes())
+	assert.Equal(t, rr.Header().Get("ETag"), got.Header().Get("ETag"))
 }
 
 // Shards on nodes without held writes do not count toward the floor: when

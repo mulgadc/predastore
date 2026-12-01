@@ -396,8 +396,8 @@ func placedRecord(ctx context.Context, p *conditionalPut, record []byte) bool {
 }
 
 // finishCommitted commits the shards of a write whose metadata is published,
-// and answers 200 once they are durable at the floor. Below it the object is
-// still readable, because a read commits the held shards it names.
+// and answers 200 once its owners hold them at the floor. Below it the object
+// is still readable, because a read commits the held shards it names.
 func finishCommitted(
 	ctx context.Context, w http.ResponseWriter, r *http.Request, p *conditionalPut,
 	id IntentID, committed Intent, written writeResult, place ObjectToShardNodes,
@@ -411,10 +411,10 @@ func finishCommitted(
 			slog.InfoContext(ctx, "A newer write overtook this one",
 				"shards_superseded", res.Overtaken, "epoch", fmt.Sprintf("%016x", id.Epoch))
 		}
-		if res.Durable < p.cfg.MinShards() {
+		if res.Owned < p.cfg.MinShards() {
 			telemetry.RecordObjectWrite(ctx, telemetry.WriteOutcomeFailed, telemetry.WriteReasonShardWrite)
 			HandleError(w, r, model.NewS3Error(model.ErrInternalError, fmt.Sprintf(
-				"%v: %d of %d at epoch %016x", errCommitFloor, res.Durable, p.cfg.MinShards(), id.Epoch), 500))
+				"%v: %d of %d on owners at epoch %016x", errCommitFloor, res.Owned, p.cfg.MinShards(), id.Epoch), 500))
 			return
 		}
 		written.committed = res.Durable
