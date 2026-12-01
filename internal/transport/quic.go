@@ -36,15 +36,30 @@ func WithRootCAs(p *x509.CertPool) QUICOption {
 	return func(qt *QUICTransport) { qt.rootCAs = p }
 }
 
+// WithShortIdleTimeout dials the named host:port peers with a short idle
+// timeout, so a connection to one whose process stops closes in seconds.
+// Other peers keep the default.
+func WithShortIdleTimeout(peers ...string) QUICOption {
+	return func(qt *QUICTransport) {
+		if qt.shortIdle == nil {
+			qt.shortIdle = make(map[string]struct{}, len(peers))
+		}
+		for _, p := range peers {
+			qt.shortIdle[p] = struct{}{}
+		}
+	}
+}
+
 // QUICTransport carries streams to other hosts over QUIC with TLS 1.3, one
 // UDP socket per node. Intra-cluster auth is the server certificate: dialers
 // verify it against RootCAs, and both sides pin the cluster ALPN.
 type QUICTransport struct {
-	pc      *net.UDPConn
-	tr      *quic.Transport
-	cert    *tls.Certificate
-	rootCAs *x509.CertPool
-	addr    *Addr
+	pc        *net.UDPConn
+	tr        *quic.Transport
+	cert      *tls.Certificate
+	rootCAs   *x509.CertPool
+	addr      *Addr
+	shortIdle map[string]struct{}
 
 	mu     sync.Mutex
 	ln     *quic.Listener
@@ -173,7 +188,7 @@ func (qt *QUICTransport) Dial(ctx context.Context, remote net.Addr) (Conn, error
 		CurvePreferences: tlsconfig.Curves,
 		NextProtos:       []string{alpnProto},
 	}
-	conn, err := qt.tr.Dial(ctx, udpAddr, tlsConf, dialQUICConfig())
+	conn, err := qt.tr.Dial(ctx, udpAddr, tlsConf, qt.dialConfig(remote))
 	if err != nil {
 		return nil, fmt.Errorf("quic dial %s: %w", remote, err)
 	}
@@ -230,6 +245,19 @@ func listenQUICConfig() *quic.Config {
 		InitialConnectionReceiveWindow: initialConnectionReceiveWindow,
 		MaxConnectionReceiveWindow:     maxConnectionReceiveWindow,
 	}
+}
+
+// The connection takes the lower of both ends' idle timeouts, so this applies
+// at both ends. A live peer acknowledges a keepalive from its connection loop,
+// which no disk write waits on.
+const shortMaxIdleTimeout = 10 * time.Second
+
+func (qt *QUICTransport) dialConfig(remote net.Addr) *quic.Config {
+	cfg := dialQUICConfig()
+	if _, ok := qt.shortIdle[remote.String()]; ok {
+		cfg.MaxIdleTimeout = shortMaxIdleTimeout
+	}
+	return cfg
 }
 
 func dialQUICConfig() *quic.Config {
