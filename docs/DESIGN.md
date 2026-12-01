@@ -126,7 +126,7 @@ Callers name peers by node id and never handle an address. `rpc.Resolver` is the
 
 The tiebreak that keeps one connection per pair is the same whether the slot is empty or not: each end keeps the connection the lower of the two node ids dialed, which both compute from the same two ids. An empty slot therefore refuses a donation the node would rather have dialed itself, and the peer keeps that connection for its own outbound use until this node's dial displaces it. A node's own dial is always kept, since refusing it would leave the end that prefers to accept with no way to open a connection at all.
 
-The pool runs no idle sweeper. A connection leaves through `Evict`, called by whichever side observes it die, or through `Close` when the node shuts down. It also leaves once `maxStreamStalls` (3) consecutive streams opened on it get no response byte at all, which is the only evidence available that a connection alive at the transport is answering nothing at the rpc layer; any response clears the run. Concurrent dials to one peer collapse onto a single connection via singleflight.
+The pool runs no idle sweeper. A connection leaves through `Evict`, called by whichever side observes it die, or through `Close` when the node shuts down. A connection that QUIC closes, for example by idle timeout, stays in the map but is not used: the next `Dial` finds its context done and dials again. It also leaves once `maxStreamStalls` (3) consecutive streams opened on it get no response byte at all, which is the only evidence available that a connection alive at the transport is answering nothing at the rpc layer; any response clears the run. Concurrent dials to one peer collapse onto a single connection via singleflight.
 
 | Layer | Lifetime | Cost |
 |---|---|---|
@@ -146,6 +146,8 @@ Every request is one stream. The stream opens with an 8-byte prefix — big-endi
 Both halves of a stream must be closed. Both the dial and the listen side cap a connection at 1000 concurrent incoming streams; unclosed streams block `OpenStream` once that cap is reached. The caps match deliberately — a reused connection is dialed by one side and accepted by the other, so a lower dial-side cap would silently throttle it.
 
 QUIC tuning lives in `internal/transport/quic.go`: 15s keepalive, 60s max idle, 5s handshake idle, 2 MiB initial and 8 MiB max stream receive windows, 16 MiB initial and 128 MiB max connection receive windows.
+
+A gate dials each blob node on another host with a 10s max idle (`WithShortIdleTimeout`). QUIC uses the lower of the two endpoints' idle timeouts, so the blob node's end uses 10s too, and quic-go caps the keepalive at half of it, 5s. A blob node whose process stops (SIGSTOP, a frozen VM) sends nothing, so the connection closes 10 to 15s later and the gate's PUTs commit without that shard. Without it, a PUT waited 45s for the shard's prepare reply and then until the 60s idle timeout. A live node acknowledges a keepalive from quic-go's connection loop, which no disk write waits on, so a drive stall does not close the connection and the 45s commit bound still applies. The gate's meta connections, and every connection a meta or blob node dials or accepts, keep 60s.
 
 ---
 

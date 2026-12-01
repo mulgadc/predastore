@@ -3,6 +3,7 @@ package transport
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/quic-go/quic-go"
 )
@@ -61,5 +62,31 @@ func TestTranslateQUICErrClassifiesConnectionClosesAndStreamAborts(t *testing.T)
 	}
 	if translateQUICErr(nil) != nil {
 		t.Fatal("translateQUICErr(nil) must stay nil")
+	}
+}
+
+// A short idle timeout applies to the peers named and to nothing else on the
+// same transport, so a gate's meta connections keep the default.
+func TestDialConfigShortensIdleOnlyForNamedPeers(t *testing.T) {
+	qt := &QUICTransport{}
+	WithShortIdleTimeout("10.0.0.2:6660", "10.0.0.3:6660")(qt)
+
+	for _, peer := range []string{"10.0.0.2:6660", "10.0.0.3:6660"} {
+		cfg := qt.dialConfig(NewAddr(NetworkQUIC, peer))
+		if cfg.KeepAlivePeriod != 15*time.Second || cfg.MaxIdleTimeout != 10*time.Second {
+			t.Fatalf("%s: keepalive %s, idle %s; want 15s, 10s", peer, cfg.KeepAlivePeriod, cfg.MaxIdleTimeout)
+		}
+		if cfg.HandshakeIdleTimeout != 5*time.Second {
+			t.Fatalf("%s: handshake idle %s; want 5s", peer, cfg.HandshakeIdleTimeout)
+		}
+	}
+	for _, peer := range []string{"10.0.0.2:6661", "10.0.0.4:6660"} {
+		cfg := qt.dialConfig(NewAddr(NetworkQUIC, peer))
+		if cfg.KeepAlivePeriod != 15*time.Second || cfg.MaxIdleTimeout != 60*time.Second {
+			t.Fatalf("%s: keepalive %s, idle %s; want 15s, 60s", peer, cfg.KeepAlivePeriod, cfg.MaxIdleTimeout)
+		}
+	}
+	if cfg := (&QUICTransport{}).dialConfig(NewAddr(NetworkQUIC, "10.0.0.2:6660")); cfg.MaxIdleTimeout != 60*time.Second {
+		t.Fatalf("a transport with no option: idle %s; want 60s", cfg.MaxIdleTimeout)
 	}
 }

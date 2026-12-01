@@ -52,8 +52,8 @@ const (
 	frozenHolderBound = 15 * time.Second
 
 	// quietPause is a stop that a live holder can make, for example under
-	// memory pressure. It is more than two keepalive periods of the blob lane
-	// and less than its idle timeout.
+	// memory pressure. It is more than one keepalive period of the blob lane
+	// (5 s) and less than its idle timeout.
 	quietPause = 6 * time.Second
 
 	// recoveryBound is how soon a holder that answers again gets shards while
