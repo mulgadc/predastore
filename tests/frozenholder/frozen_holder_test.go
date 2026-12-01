@@ -247,6 +247,7 @@ func (r *relay) connections() int {
 // shardFailures counts "Shard write failed" records that name the holder.
 type shardFailures struct {
 	slog.Handler
+
 	n *atomic.Int64
 }
 
@@ -376,20 +377,25 @@ func (g gate) do(t testing.TB, method, key string, body []byte) (int, []byte) {
 	return status, out
 }
 
-// doHeader is do, with the response headers.
+// doHeader is do, with the response headers. It makes no assertion, so a
+// goroutine other than the test's may call it; a failure is a zero status.
 func (g gate) doHeader(t testing.TB, method, key string, body []byte) (int, []byte, http.Header) {
 	t.Helper()
 	url := g.base + "/" + bucket + "/" + key
 	req, err := http.NewRequest(method, url, bytes.NewReader(body)) //nolint:noctx // bounded by the client and the test.
-	require.NoError(t, err)
+	if err != nil {
+		return 0, []byte(err.Error()), nil
+	}
 	req.ContentLength = int64(len(body))
 	sum := sha256.Sum256(body)
 	payloadHash := hex.EncodeToString(sum[:])
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
 	signer := v4.NewSigner(func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true })
-	require.NoError(t, signer.SignHTTP(context.Background(),
+	if err := signer.SignHTTP(context.Background(),
 		aws.Credentials{AccessKeyID: accessKey, SecretAccessKey: secretKey},
-		req, payloadHash, "s3", region, time.Now().UTC()))
+		req, payloadHash, "s3", region, time.Now().UTC()); err != nil {
+		return 0, []byte(err.Error()), nil
+	}
 
 	resp, err := g.client.Do(req)
 	if err != nil {
