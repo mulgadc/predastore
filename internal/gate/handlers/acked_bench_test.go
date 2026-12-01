@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"testing"
+	"time"
 )
 
 // quietLogs discards logging for one benchmark. The blob stores log as they
@@ -75,6 +76,32 @@ func BenchmarkPutObjectRealStoreDegraded(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+// BenchmarkPutObjectSilentHolder is an RS(2,1) write while one holder takes
+// dials and never answers them. The first PUT waits out one dial and marks the
+// holder silent; each timed PUT then fails fast to it and writes at the floor.
+func BenchmarkPutObjectSilentHolder(b *testing.B) {
+	for _, sz := range benchSizes[2:4] {
+		b.Run("rs-2-1/"+sz.name, func(b *testing.B) {
+			quietLogs(b)
+			g := newFailFastGate(b, 250*time.Millisecond)
+			g.start(b, 1)
+			g.start(b, 2)
+			body := bytes.Repeat([]byte("x"), sz.size)
+			if rr := g.put("first", body); rr.Code != http.StatusOK {
+				b.Fatalf("first put: %d %s", rr.Code, rr.Body.String())
+			}
+			b.SetBytes(int64(sz.size))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				if rr := g.put(fmt.Sprintf("k%09d", i), body); rr.Code != http.StatusOK {
+					b.Fatalf("put: %d %s", rr.Code, rr.Body.String())
+				}
+			}
+		})
 	}
 }
 

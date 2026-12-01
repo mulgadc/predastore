@@ -128,6 +128,8 @@ The tiebreak that keeps one connection per pair is the same whether the slot is 
 
 The pool runs no idle sweeper. A connection leaves through `Evict`, called by whichever side observes it die, or through `Close` when the node shuts down. It also leaves once `maxStreamStalls` (3) consecutive streams opened on it get no response byte at all, which is the only evidence available that a connection alive at the transport is answering nothing at the rpc layer; any response clears the run. Concurrent dials to one peer collapse onto a single connection via singleflight.
 
+A gate's pool fails fast to a blob node that does not answer. After a dial to the node times out, `Dial` returns `ErrPeerSilent` at once, without dialing, until a dial to it succeeds. While the node is down, one redial at a time runs in the background, started by the next `Dial`. A successful redial or a donated connection ends the down state. A stripe then writes to the holders that answer, with the degraded-write floor, so a frozen node costs each later write one shard and no handshake wait. Only timeouts mark a node down, because a refused dial already fails fast. Meta nodes are not in the list: the meta client moves to another replica on its own. The pool logs one WARN when a node goes down, one INFO when it answers again, and a WARN for each caller that waited on a dial while the node was down, which is a defect.
+
 | Layer | Lifetime | Cost |
 |---|---|---|
 | Connection | Long-lived, pooled | TLS handshake, once per peer pair |

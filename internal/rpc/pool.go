@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"strconv"
 	"sync"
 	"time"
@@ -25,6 +26,11 @@ var ErrPoolClosed = errors.New("connection pool closed")
 // a failed dial so that it costs the caller one request rather than the node.
 var ErrDialResult = errors.New("connection pool dial returned no connection")
 
+// ErrPeerSilent is returned by Dial, without dialing, for a node whose last
+// dial timed out, until a dial to it succeeds. One redial at a time runs in the
+// background, so the caller loses a shard rather than waiting out a handshake.
+var ErrPeerSilent = errors.New("peer did not answer its last dial; this dial was not attempted")
+
 // maxStreamStalls is how many streams in a row may get no response at all
 // before the pool drops the connection carrying them. One stall is ordinary
 // and three in a row is not a connection worth keeping.
@@ -36,6 +42,29 @@ type PoolOption func(*ConnPool)
 // when its own context does.
 func WithDialTimeout(d time.Duration) PoolOption {
 	return func(p *ConnPool) { p.dialTimeout = d }
+}
+
+// WithFailFastDial makes Dial fail at once for a listed node whose last dial
+// timed out, until a dial to it succeeds. A gate gives it its blob nodes: a
+// stripe meets its write floor without the silent holder, so waiting buys nothing.
+func WithFailFastDial(nodes []config.NodeID) PoolOption {
+	return func(p *ConnPool) {
+		p.silent = make(map[config.NodeID]*silence, len(nodes))
+		for _, id := range nodes {
+			p.silent[id] = &silence{}
+		}
+	}
+}
+
+// silence is the fail-fast state of one listed node, guarded by the pool's mu.
+// err is the last dial timeout and is nil while the node answers. redials
+// counts the background redials started, each one call into the group.
+type silence struct {
+	err       error
+	since     time.Time
+	redialing bool
+	redials   int
+	waiting   int
 }
 
 // pooled is a connection, which side opened it, and the run of streams it has
@@ -58,6 +87,14 @@ type ConnPool struct {
 	res         *Resolver
 	dialTimeout time.Duration
 	sf          singleflight.Group
+
+	// silent holds a fail-fast state for each node named by WithFailFastDial.
+	// Its keys are fixed at construction; the states are guarded by mu.
+	silent map[config.NodeID]*silence
+
+	// waitWhileSilent makes Dial wait on a dial to a node that is down rather
+	// than fail fast. Tests set it to reach the record of that defect.
+	waitWhileSilent bool
 
 	mu     sync.RWMutex
 	conns  map[config.NodeID]pooled
@@ -118,37 +155,45 @@ func (p *ConnPool) Dial(ctx context.Context, remote config.NodeID) (transport.Co
 		return conn, err
 	}
 
-	ch := p.sf.DoChan(strconv.FormatUint(uint64(remote), 10), func() (any, error) {
-		if conn, err := p.held(remote); conn != nil || err != nil {
-			return conn, err
-		}
+	key := strconv.FormatUint(uint64(remote), 10)
+	dial := func() (any, error) { return p.dial(remote) }
 
-		route, err := p.res.Route(remote)
-		if err != nil {
+	s := p.silent[remote]
+	waitingWhileDown := false
+	if s != nil {
+		p.mu.Lock()
+		if s.err != nil && !p.waitWhileSilent {
+			// The last timeout is text, not wrapped: this dial did not time out,
+			// and a caller that checks for a timeout must not count it as one.
+			err := fmt.Errorf("dial node %d: %w (last dial %s ago: %s)", remote, ErrPeerSilent, time.Since(s.since).Round(time.Millisecond), s.err.Error())
+			if !s.redialing {
+				s.redialing = true
+				s.redials++
+				// Only the caller that starts the redial registers with the
+				// group, so a long outage leaves no waiter behind per call.
+				go p.endRedial(s, p.sf.DoChan(key, dial))
+			}
+			p.mu.Unlock()
 			return nil, err
 		}
+		waitingWhileDown = s.err != nil
+		s.waiting++
+		p.mu.Unlock()
+		defer func() {
+			p.mu.Lock()
+			s.waiting--
+			p.mu.Unlock()
+		}()
+	}
 
-		dialCtx, cancelTimeout := context.WithTimeout(context.Background(), p.dialTimeout)
-		conn, err := route.Transport.Dial(dialCtx, route.Addr)
-		cancelTimeout()
-		if err != nil {
-			return nil, fmt.Errorf("dial node %d: %w", remote, err)
-		}
-
-		// Losing the tiebreak leaves the peer's connection in the pool and this
-		// one owned here, so it is closed rather than returned.
-		kept, ok := p.insert(remote, conn, true)
-		if !ok {
-			conn.Close()
-		}
-		if kept == nil {
-			return nil, ErrPoolClosed
-		}
-		if kept == conn {
-			p.serveDialed(conn)
-		}
-		return kept, nil
-	})
+	ch := p.sf.DoChan(key, dial)
+	if waitingWhileDown {
+		start := time.Now()
+		defer func() {
+			slog.Warn("callers waited for a dial to a silent peer",
+				"node", remote, "waited", 1, "wait_ms", time.Since(start).Milliseconds())
+		}()
+	}
 
 	select {
 	case res := <-ch:
@@ -165,6 +210,83 @@ func (p *ConnPool) Dial(ctx context.Context, remote config.NodeID) (transport.Co
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// dial opens a connection to a node and offers it to the pool. It runs
+// detached from every caller, so only its own result marks a node silent.
+func (p *ConnPool) dial(remote config.NodeID) (any, error) {
+	if conn, err := p.held(remote); conn != nil || err != nil {
+		return conn, err
+	}
+
+	route, err := p.res.Route(remote)
+	if err != nil {
+		return nil, err
+	}
+
+	dialCtx, cancelTimeout := context.WithTimeout(context.Background(), p.dialTimeout)
+	conn, err := route.Transport.Dial(dialCtx, route.Addr)
+	cancelTimeout()
+	if err != nil {
+		err = fmt.Errorf("dial node %d: %w", remote, err)
+		if s := p.silent[remote]; s != nil && isDialTimeout(err) {
+			p.markSilent(remote, s, err)
+		}
+		return nil, err
+	}
+
+	// Losing the tiebreak leaves the peer's connection in the pool and this
+	// one owned here, so it is closed rather than returned.
+	kept, ok := p.insert(remote, conn, true)
+	if !ok {
+		conn.Close()
+	}
+	if kept == nil {
+		return nil, ErrPoolClosed
+	}
+	if kept == conn {
+		p.serveDialed(conn)
+	}
+	return kept, nil
+}
+
+// endRedial lets the next fail-fast Dial start a redial once this one ends. The
+// group forgets a key before it delivers the result, so a later DoChan always
+// starts a new dial rather than joining one that has finished.
+func (p *ConnPool) endRedial(s *silence, ch <-chan singleflight.Result) {
+	<-ch
+	p.mu.Lock()
+	s.redialing = false
+	p.mu.Unlock()
+}
+
+// markSilent records a dial to a listed node that timed out. Only the first
+// timeout after the node answered is logged, so an outage logs one line here.
+func (p *ConnPool) markSilent(remote config.NodeID, s *silence, err error) {
+	p.mu.Lock()
+	first := s.err == nil
+	if first {
+		s.since = time.Now()
+	}
+	s.err = err
+	waited := s.waiting
+	p.mu.Unlock()
+
+	if first {
+		slog.Warn("peer dial timed out, failing fast until a dial succeeds",
+			"node", remote, "waited", waited, "err", err)
+	}
+}
+
+// isDialTimeout reports a dial that got no answer: the transport's handshake
+// timed out, or the pool's own dial deadline passed. A refused or rejected
+// dial fails fast already, so it is not worth remembering.
+func isDialTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // Donate offers an accepted connection to the pool, which takes ownership when
@@ -219,23 +341,37 @@ func (p *ConnPool) Dialed() []transport.Conn {
 // is failing would then refuse the working connection its peer was offering it
 // and have no way to send at all. Our dial displaces it when it lands.
 func (p *ConnPool) insert(remote config.NodeID, c transport.Conn, dialed bool) (transport.Conn, bool) {
+	kept, ok, answered, down := p.place(remote, c, dialed)
+	if answered {
+		slog.Info("peer answers again", "node", remote, "down_ms", down.Milliseconds())
+	}
+	return kept, ok
+}
+
+// place is insert under the lock. A connection placed for a node marked silent
+// ends its silence, and place reports that and how long it lasted.
+func (p *ConnPool) place(remote config.NodeID, c transport.Conn, dialed bool) (kept transport.Conn, ok, answered bool, down time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
-		return nil, false
+		return nil, false, false, 0
 	}
 
 	preferred := p.source < remote
-	e, ok := p.conns[remote]
+	e, held := p.conns[remote]
 	switch {
-	case ok && e.conn != c:
+	case held && e.conn != c:
 		if e.dialed != dialed && e.conn.Context().Err() == nil && e.dialed == preferred {
-			return e.conn, false
+			return e.conn, false, false, 0
 		}
 		e.conn.Close()
 	}
 	p.conns[remote] = pooled{conn: c, dialed: dialed}
-	return c, true
+	if s := p.silent[remote]; s != nil && s.err != nil {
+		answered, down = true, time.Since(s.since)
+		s.err = nil
+	}
+	return c, true, answered, down
 }
 
 // serveDialed hands a freshly dialed connection to whoever answers streams on

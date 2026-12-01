@@ -248,4 +248,16 @@ func TestGateDoesNotRedialASilentBlobNodeOnEachPut(t *testing.T) {
 		require.Equal(t, http.StatusOK, status, "GET %s: %s", key, got)
 		require.Equal(t, want, got, "GET %s", key)
 	}
+
+	// An overwrite also releases the old object's shards, which is a second
+	// round of dials to its holders, the silent node among them.
+	start = time.Now()
+	overwrite := []byte("first object, overwritten")
+	status, out := g.do(t, http.MethodPut, "first", overwrite)
+	require.Equal(t, http.StatusOK, status, "overwrite: %s", out)
+	require.Less(t, time.Since(start), handshakeIdleTimeout,
+		"an overwrite waited for a dial to the silent node")
+	status, got := g.do(t, http.MethodGet, "first", nil)
+	require.Equal(t, http.StatusOK, status, "GET first: %s", got)
+	require.Equal(t, overwrite, got)
 }
