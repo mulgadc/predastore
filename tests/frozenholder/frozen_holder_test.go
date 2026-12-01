@@ -56,7 +56,14 @@ const (
 	// and less than its idle timeout.
 	quietPause = 6 * time.Second
 
+	// recoveryBound is how soon a holder that answers again gets shards while
+	// PUTs continue.
+	recoveryBound = 10 * time.Second
+
 	holderNode = 5
+
+	// degradedHeader names a PUT that committed short of a holder.
+	degradedHeader = "X-Spx-Degraded-Write"
 )
 
 // Hosts verify a QUIC peer against the system roots, which a process reads
@@ -129,6 +136,7 @@ type relay struct {
 	frozen   atomic.Bool
 	answered atomic.Int64
 	sent     atomic.Int64
+	dropped  atomic.Int64
 
 	mu    sync.Mutex
 	ups   map[string]*net.UDPConn
@@ -137,7 +145,7 @@ type relay struct {
 
 // newRelay listens on frontIP at a free port and forwards to the same port on
 // backIP, where the holder binds.
-func newRelay(t *testing.T, frontIP, backIP string) *relay {
+func newRelay(t testing.TB, frontIP, backIP string) *relay {
 	t.Helper()
 	front, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(frontIP)})
 	require.NoError(t, err)
@@ -171,6 +179,7 @@ func (r *relay) run() {
 		}
 		r.noteInitial(buf[:n])
 		if r.frozen.Load() {
+			r.dropped.Add(int64(n))
 			continue
 		}
 		up, err := r.upstream(client)
@@ -261,7 +270,7 @@ func (h shardFailures) WithGroup(name string) slog.Handler {
 	return shardFailures{Handler: h.Handler.WithGroup(name), n: h.n}
 }
 
-func countShardFailures(t *testing.T) *atomic.Int64 {
+func countShardFailures(t testing.TB) *atomic.Int64 {
 	t.Helper()
 	prev := slog.Default()
 	n := &atomic.Int64{}
@@ -272,7 +281,7 @@ func countShardFailures(t *testing.T) *atomic.Int64 {
 	return n
 }
 
-func freeUDPPort(t *testing.T) int {
+func freeUDPPort(t testing.TB) int {
 	t.Helper()
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	require.NoError(t, err)
@@ -281,7 +290,7 @@ func freeUDPPort(t *testing.T) int {
 	return port
 }
 
-func freeTCPPort(t *testing.T) int {
+func freeTCPPort(t testing.TB) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -298,7 +307,7 @@ type gate struct {
 // startCluster runs host 1 (a gate, a meta replica and blob nodes 3 and 4) and
 // host 2 (blob node 5). Host 2 binds 127.0.0.3 and is dialled at 127.0.0.2,
 // where the relay forwards to it, as a host behind NAT is.
-func startCluster(t *testing.T, r *relay) gate {
+func startCluster(t testing.TB, r *relay) gate {
 	t.Helper()
 	pemBytes, err := os.ReadFile(certPath)
 	require.NoError(t, err)
@@ -361,7 +370,14 @@ func startCluster(t *testing.T, r *relay) gate {
 	return gate{base: "https://127.0.0.1:" + strconv.Itoa(gatePort), client: client}
 }
 
-func (g gate) do(t *testing.T, method, key string, body []byte) (int, []byte) {
+func (g gate) do(t testing.TB, method, key string, body []byte) (int, []byte) {
+	t.Helper()
+	status, out, _ := g.doHeader(t, method, key, body)
+	return status, out
+}
+
+// doHeader is do, with the response headers.
+func (g gate) doHeader(t testing.TB, method, key string, body []byte) (int, []byte, http.Header) {
 	t.Helper()
 	url := g.base + "/" + bucket + "/" + key
 	req, err := http.NewRequest(method, url, bytes.NewReader(body)) //nolint:noctx // bounded by the client and the test.
@@ -377,17 +393,17 @@ func (g gate) do(t *testing.T, method, key string, body []byte) (int, []byte) {
 
 	resp, err := g.client.Do(req)
 	if err != nil {
-		return 0, []byte(err.Error())
+		return 0, []byte(err.Error()), nil
 	}
 	defer resp.Body.Close()
 	out, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, out
+	return resp.StatusCode, out, resp.Header
 }
 
 // warmUp retries a PUT until the hosts have started and elected a meta leader,
 // and then until one PUT wrote its shard to the holder through the relay with
 // no shard failure, so the gate holds a pooled connection to it.
-func (g gate) warmUp(t *testing.T, r *relay, failures *atomic.Int64) {
+func (g gate) warmUp(t testing.TB, r *relay, failures *atomic.Int64) {
 	t.Helper()
 	body := make([]byte, 1<<20)
 	_, err := rand.Read(body)
@@ -395,8 +411,9 @@ func (g gate) warmUp(t *testing.T, r *relay, failures *atomic.Int64) {
 	deadline := time.Now().Add(90 * time.Second)
 	for i := 0; time.Now().Before(deadline); i++ {
 		sent, failed := r.sent.Load(), failures.Load()
-		status, _ := g.do(t, http.MethodPut, fmt.Sprintf("warm-%d", i), body)
-		if status == http.StatusOK && r.sent.Load()-sent >= int64(len(body))/2 && failures.Load() == failed {
+		status, _, h := g.doHeader(t, http.MethodPut, fmt.Sprintf("warm-%d", i), body)
+		if status == http.StatusOK && h.Get(degradedHeader) == "" &&
+			r.sent.Load()-sent >= int64(len(body))/2 && failures.Load() == failed {
 			return
 		}
 		time.Sleep(time.Second)
@@ -404,7 +421,7 @@ func (g gate) warmUp(t *testing.T, r *relay, failures *atomic.Int64) {
 	t.Fatalf("the gate never wrote a shard to the holder through the relay")
 }
 
-func (g gate) requireRead(t *testing.T, key string, want []byte) {
+func (g gate) requireRead(t testing.TB, key string, want []byte) {
 	t.Helper()
 	status, got := g.do(t, http.MethodGet, key, nil)
 	require.Equal(t, http.StatusOK, status, "GET %s: %s", key, got)
@@ -420,30 +437,66 @@ func TestPutDoesNotWaitOutAPooledConnectionToAFrozenHolder(t *testing.T) {
 	r := newRelay(t, "127.0.0.2", "127.0.0.3")
 	g := startCluster(t, r)
 	g.warmUp(t, r, failures)
+
+	before := make([]byte, 1<<20)
+	_, err := rand.Read(before)
+	require.NoError(t, err)
+	status, out, h := g.doHeader(t, http.MethodPut, "before", before)
+	require.Equal(t, http.StatusOK, status, "PUT before the freeze: %s", out)
+	require.Empty(t, h.Get(degradedHeader), "PUT before the freeze was degraded")
 	conns := r.connections()
 
 	r.frozen.Store(true)
+	// A read that is on the pooled connection when it closes.
+	type read struct {
+		status int
+		body   []byte
+		took   time.Duration
+	}
+	readDone := make(chan read, 1)
+	go func() {
+		start := time.Now()
+		status, body := g.do(t, http.MethodGet, "before", nil)
+		readDone <- read{status, body, time.Since(start)}
+	}()
+
 	body := []byte("written while the holder is frozen")
 	start := time.Now()
-	status, out := g.do(t, http.MethodPut, "frozen", body)
+	status, out, h = g.doHeader(t, http.MethodPut, "frozen", body)
 	elapsed := time.Since(start)
-	t.Logf("PUT with a frozen holder took %s", elapsed)
+	t.Logf("PUT on the pooled connection to a frozen holder took %s", elapsed)
 	require.Equal(t, http.StatusOK, status, "PUT with a frozen holder: %s", out)
 	require.Equal(t, conns, r.connections(), "the gate dialled the holder again; the pooled connection was not the one tested")
 	require.Less(t, elapsed, frozenHolderBound,
 		"the PUT waited %s for a holder that stopped answering on a pooled connection", elapsed)
+	require.Equal(t, "1", h.Get(degradedHeader), "the PUT did not commit short of the frozen holder")
 	g.requireRead(t, "frozen", body)
 
-	// After the thaw, the gate connects to the holder again.
-	r.frozen.Store(false)
-	before := r.answered.Load()
+	got := <-readDone
+	t.Logf("GET on the pooled connection to a frozen holder took %s", got.took)
+	require.Equal(t, http.StatusOK, got.status, "GET with a frozen holder: %s", got.body)
+	require.Equal(t, before, got.body)
+
+	// The pooled connection is gone, so the next PUT dials the frozen holder.
 	start = time.Now()
-	for i := 0; r.answered.Load() == before; i++ {
-		require.Less(t, time.Since(start), 30*time.Second, "the gate never wrote to the holder after the thaw")
-		status, out := g.do(t, http.MethodPut, fmt.Sprintf("thawed-%d", i), []byte("after the thaw"))
+	status, out, h = g.doHeader(t, http.MethodPut, "frozen-2", body)
+	t.Logf("PUT after the pooled connection closed took %s", time.Since(start))
+	require.Equal(t, http.StatusOK, status, "second PUT with a frozen holder: %s", out)
+	require.Equal(t, "1", h.Get(degradedHeader), "the second PUT did not commit short of the frozen holder")
+
+	// After the thaw, a PUT lands a shard on the holder again.
+	r.frozen.Store(false)
+	start = time.Now()
+	for i := 0; ; i++ {
+		status, out, h := g.doHeader(t, http.MethodPut, fmt.Sprintf("thawed-%d", i), []byte("after the thaw"))
 		require.Equal(t, http.StatusOK, status, "PUT after the thaw: %s", out)
+		if h.Get(degradedHeader) == "" {
+			break
+		}
+		require.Less(t, time.Since(start), recoveryBound, "no PUT reached the holder within %s of the thaw", recoveryBound)
+		time.Sleep(100 * time.Millisecond)
 	}
-	t.Logf("the holder answered again %s after the thaw", time.Since(start))
+	t.Logf("a PUT wrote all shards %s after the thaw", time.Since(start))
 }
 
 // A holder that stops for less than the idle timeout, with large shard writes
@@ -467,12 +520,24 @@ func TestAQuietLiveHolderKeepsItsPooledConnection(t *testing.T) {
 	}
 
 	r.frozen.Store(true)
+	dropped := r.dropped.Load()
 	var wg sync.WaitGroup
 	statuses := make([]int, writers)
+	degraded := make([]string, writers)
 	for i := range writers {
 		wg.Go(func() {
-			statuses[i], _ = g.do(t, http.MethodPut, fmt.Sprintf("large-%d", i), bodies[i])
+			var h http.Header
+			statuses[i], _, h = g.doHeader(t, http.MethodPut, fmt.Sprintf("large-%d", i), bodies[i])
+			if h != nil {
+				degraded[i] = h.Get(degradedHeader)
+			}
 		})
+	}
+	// The pause counts from when shard data to the holder is in flight.
+	frozenAt := time.Now()
+	for r.dropped.Load()-dropped < 16<<10 {
+		require.Less(t, time.Since(frozenAt), time.Second, "no shard data went to the holder")
+		time.Sleep(10 * time.Millisecond)
 	}
 	time.Sleep(quietPause)
 	r.frozen.Store(false)
@@ -480,10 +545,54 @@ func TestAQuietLiveHolderKeepsItsPooledConnection(t *testing.T) {
 
 	for i, status := range statuses {
 		require.Equal(t, http.StatusOK, status, "PUT large-%d", i)
+		require.Empty(t, degraded[i], "PUT large-%d committed short of the paused holder", i)
 	}
 	require.Equal(t, conns, r.connections(), "the gate opened a new connection to a holder that paused for %s", quietPause)
 	require.Equal(t, failed, failures.Load(), "a shard write to the paused holder failed")
 	for i, body := range bodies {
 		g.requireRead(t, fmt.Sprintf("large-%d", i), body)
 	}
+}
+
+// BenchmarkPutObjectOverBlobLane is a PUT at RS(2,1) on three blob nodes, so
+// each PUT sends one shard over QUIC to the blob node on the other host.
+func BenchmarkPutObjectOverBlobLane(b *testing.B) {
+	for _, size := range []int{64 << 10, 1 << 20, 4 << 20} {
+		b.Run(fmt.Sprintf("%dKiB", size>>10), func(b *testing.B) {
+			g, body := benchCluster(b, size)
+			b.SetBytes(int64(size))
+			for i := 0; b.Loop(); i++ {
+				if status, out := g.do(b, http.MethodPut, fmt.Sprintf("bench-%d", i), body); status != http.StatusOK {
+					b.Fatalf("PUT: %d %s", status, out)
+				}
+			}
+		})
+	}
+	b.Run("parallel-1024KiB", func(b *testing.B) {
+		g, body := benchCluster(b, 1<<20)
+		b.SetBytes(int64(len(body)))
+		var next atomic.Int64
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				key := fmt.Sprintf("bench-%d", next.Add(1))
+				if status, out := g.do(b, http.MethodPut, key, body); status != http.StatusOK {
+					b.Errorf("PUT: %d %s", status, out)
+					return
+				}
+			}
+		})
+	})
+}
+
+func benchCluster(b *testing.B, size int) (gate, []byte) {
+	b.Helper()
+	failures := countShardFailures(b)
+	r := newRelay(b, "127.0.0.2", "127.0.0.3")
+	g := startCluster(b, r)
+	g.warmUp(b, r, failures)
+	body := make([]byte, size)
+	_, err := rand.Read(body)
+	require.NoError(b, err)
+	return g, body
 }
