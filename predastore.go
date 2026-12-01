@@ -405,7 +405,11 @@ func buildNode(cfg *Config, host HostConfig, n NodeConfig, opts Options, barrier
 		trs = append(trs, transport.NewPipeTransport(host.Addr, port))
 	}
 	if hasRemoteNodes(cfg, host.ID) {
-		quic, qerr := transport.NewQUICTransport(config.HostBindAddr(host), port, host.TLSCert, host.TLSKey)
+		// A gate drops its connection to a remote blob node whose process
+		// stops within seconds, so its PUTs commit without that shard rather
+		// than wait on it. Its meta connections keep the default.
+		quic, qerr := transport.NewQUICTransport(config.HostBindAddr(host), port, host.TLSCert, host.TLSKey,
+			transport.WithShortIdleTimeout(shortIdlePeers(cfg, host.ID, n.Role)...))
 		if qerr != nil {
 			return builtNode{}, fmt.Errorf("node %d quic transport: %w", n.ID, qerr)
 		}

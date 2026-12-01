@@ -4,7 +4,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mulgadc/predastore/internal/rpc"
+	"github.com/mulgadc/predastore/internal/transport"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // twoHostCluster is two hosts, each running a gate and two blob nodes, which is
@@ -126,4 +129,46 @@ func TestStreamRangeReadsReachTheGate(t *testing.T) {
 	on := true
 	c.RS.StreamRangeReads = &on
 	assert.True(t, gateConfig(c, c.Hosts[0], c.Hosts[0].Nodes[0], nil, nil).RS.StreamRangeReads)
+}
+
+// A gate's short idle timeout names each blob node on another host and no
+// other route: not a meta replica, and not a node it reaches over the pipe.
+// Each name must be the address the resolver dials, or the option misses it.
+// No other role gets one.
+func TestGateShortensIdleOnlyToRemoteBlobNodes(t *testing.T) {
+	c := twoHostCluster()
+	c.Hosts = append(c.Hosts, HostConfig{
+		ID: 3, Addr: "10.0.0.3", TLSCert: "cert", TLSKey: "key",
+		Nodes: []NodeConfig{{ID: 9, Role: RoleBlob}, {ID: 10, Role: RoleMeta}},
+	})
+	for _, h := range c.Hosts {
+		for i := range h.Nodes {
+			if h.Nodes[i].Role != RoleGate {
+				h.Nodes[i].Port = 6660 + i
+			}
+		}
+	}
+	c.Hosts[1].Nodes = append(c.Hosts[1].Nodes, NodeConfig{ID: 8, Role: RoleMeta, Port: 6670})
+
+	got := shortIdlePeers(c, 1, RoleGate)
+	assert.ElementsMatch(t, []string{"10.0.0.2:6661", "10.0.0.2:6662", "10.0.0.3:6660"}, got)
+	for _, role := range []Role{RoleBlob, RoleMeta} {
+		assert.Empty(t, shortIdlePeers(c, 1, role), "role %s", role)
+	}
+
+	quic, err := transport.NewQUICDialTransport("127.0.0.1", 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = quic.Close() })
+	res, err := rpc.NewResolver(c, 1, transport.NewPipeTransport("10.0.0.1", 0), quic)
+	require.NoError(t, err)
+	for _, id := range []NodeID{6, 7, 9} {
+		route, err := res.Route(id)
+		require.NoError(t, err)
+		assert.Contains(t, got, route.Addr.String(), "blob node %d", id)
+	}
+	for _, id := range []NodeID{2, 3, 4, 8, 10} {
+		route, err := res.Route(id)
+		require.NoError(t, err)
+		assert.NotContains(t, got, route.Addr.String(), "node %d", id)
+	}
 }

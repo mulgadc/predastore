@@ -2,7 +2,9 @@ package predastore
 
 import (
 	"cmp"
+	"net"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/mulgadc/predastore/internal/config"
@@ -114,6 +116,24 @@ func hasRemoteNodes(c *Config, hostID HostID) bool {
 	return slices.ContainsFunc(c.Hosts, func(h HostConfig) bool {
 		return h.ID != hostID && len(h.Nodes) > 0
 	})
+}
+
+// shortIdlePeers is the host:port a gate dials for each blob node on another
+// host, built as the resolver builds its quic routes. Other roles get none.
+func shortIdlePeers(c *Config, hostID HostID, role Role) []string {
+	if role != RoleGate {
+		return nil
+	}
+	var out []string
+	for _, h := range c.Hosts {
+		if h.ID == hostID {
+			continue
+		}
+		for _, n := range hostNodesByRole(h, RoleBlob) {
+			out = append(out, net.JoinHostPort(h.Addr, strconv.Itoa(n.Port)))
+		}
+	}
+	return out
 }
 
 // hostNodesByRole is every node with the role that runs on this host.
