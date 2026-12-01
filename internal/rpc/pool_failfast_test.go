@@ -125,12 +125,6 @@ func (r *failFastRig) dialAsync(ctx context.Context, node config.NodeID) <-chan 
 	return out
 }
 
-func (r *failFastRig) waiting(node config.NodeID) int {
-	r.pool.mu.RLock()
-	defer r.pool.mu.RUnlock()
-	return r.pool.silent[node].waiting
-}
-
 func (r *failFastRig) joins(node config.NodeID) int {
 	r.pool.mu.RLock()
 	defer r.pool.mu.RUnlock()
@@ -195,22 +189,9 @@ func (l *logRecords) with(prefix string) []slog.Record {
 	return out
 }
 
-func attr(r slog.Record, key string) slog.Value {
-	var v slog.Value
-	r.Attrs(func(a slog.Attr) bool {
-		if a.Key == key {
-			v = a.Value
-			return false
-		}
-		return true
-	})
-	return v
-}
-
 const (
 	logTimedOut = "peer dial timed out"
 	logAnswers  = "peer answers again"
-	logWaited   = "callers waited for a dial to a silent peer"
 )
 
 // After one dial to a listed node times out, Dial fails at once without dialing,
@@ -258,12 +239,6 @@ func TestDialFailsFastAfterADialTimesOut(t *testing.T) {
 	timedOut := logs.with(logTimedOut)
 	if len(timedOut) != 1 || timedOut[0].Level != slog.LevelWarn {
 		t.Fatalf("got %d %q records, want one WARN", len(timedOut), logTimedOut)
-	}
-	if w := attr(timedOut[0], "waited").Int64(); w != 1 {
-		t.Fatalf("timeout record waited=%d, want 1 (the first caller)", w)
-	}
-	if n := len(logs.with(logWaited)); n != 0 {
-		t.Fatalf("got %d %q records, want none", n, logWaited)
 	}
 }
 
@@ -416,46 +391,6 @@ func TestCloseDuringARedial(t *testing.T) {
 	}
 	if _, err := r.pool.Dial(context.Background(), 2); !errors.Is(err, ErrPoolClosed) {
 		t.Fatalf("got %v, want ErrPoolClosed", err)
-	}
-}
-
-// The timeout record counts every caller that waited out the first dial, and
-// a caller that waits on a dial while the node is down logs the defect.
-func TestCallersThatWaitOnASilentPeerAreCounted(t *testing.T) {
-	logs := recordLogs(t)
-	r := newFailFastRig(t, WithFailFastDial([]config.NodeID{2}))
-
-	results := make([]<-chan dialOutcome, 10)
-	for i := range results {
-		results[i] = r.dialAsync(context.Background(), 2)
-	}
-	waitFor(t, "10 callers on the first dial", func() bool { return r.joins(2) == 10 && r.waiting(2) == 10 })
-	r.tr.outcomes <- dialOutcome{err: handshakeTimeoutError{}}
-	for _, res := range results {
-		if got := <-res; !isDialTimeout(got.err) {
-			t.Fatalf("caller: got %v, want the timeout", got.err)
-		}
-	}
-	timedOut := logs.with(logTimedOut)
-	if len(timedOut) != 1 {
-		t.Fatalf("got %d %q records, want 1", len(timedOut), logTimedOut)
-	}
-	if w := attr(timedOut[0], "waited").Int64(); w != 10 {
-		t.Fatalf("timeout record waited=%d, want 10", w)
-	}
-
-	r.pool.mu.Lock()
-	r.pool.waitWhileSilent = true
-	r.pool.mu.Unlock()
-	waiter := r.dialAsync(context.Background(), 2)
-	r.tr.outcomes <- dialOutcome{err: handshakeTimeoutError{}}
-	<-waiter
-	waited := logs.with(logWaited)
-	if len(waited) != 1 || waited[0].Level != slog.LevelWarn {
-		t.Fatalf("got %d %q records, want one WARN", len(waited), logWaited)
-	}
-	if w := attr(waited[0], "waited").Int64(); w != 1 {
-		t.Fatalf("defect record waited=%d, want 1", w)
 	}
 }
 

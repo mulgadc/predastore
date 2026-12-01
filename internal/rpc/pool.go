@@ -69,7 +69,6 @@ type silence struct {
 	since     time.Time
 	redialing bool
 	joins     int
-	waiting   int
 	placed    uint64
 }
 
@@ -97,10 +96,6 @@ type ConnPool struct {
 	// silent holds a fail-fast state for each node named by WithFailFastDial.
 	// Its keys are fixed at construction; the states are guarded by mu.
 	silent map[config.NodeID]*silence
-
-	// waitWhileSilent makes Dial wait on a dial to a node that is down rather
-	// than fail fast. Tests set it to reach the record of that defect.
-	waitWhileSilent bool
 
 	mu     sync.RWMutex
 	conns  map[config.NodeID]pooled
@@ -172,7 +167,7 @@ func (p *ConnPool) Dial(ctx context.Context, remote config.NodeID) (transport.Co
 	// The check and the join are one step under mu. Only a dial marks a node
 	// down, and it takes mu to do so, so no dial times out between the two.
 	p.mu.Lock()
-	if s.err != nil && !p.waitWhileSilent {
+	if s.err != nil {
 		// The last timeout is text, not wrapped: this dial did not time out,
 		// and a caller that checks for a timeout must not count it as one.
 		err := fmt.Errorf("dial node %d: %w (last dial %s ago: %s)", remote, ErrPeerSilent, time.Since(s.since).Round(time.Millisecond), s.err.Error())
@@ -186,23 +181,9 @@ func (p *ConnPool) Dial(ctx context.Context, remote config.NodeID) (transport.Co
 		p.mu.Unlock()
 		return nil, err
 	}
-	waitingWhileDown := s.err != nil
-	s.waiting++
 	s.joins++
 	ch := p.sf.DoChan(key, dial)
 	p.mu.Unlock()
-	defer func() {
-		p.mu.Lock()
-		s.waiting--
-		p.mu.Unlock()
-	}()
-	if waitingWhileDown {
-		start := time.Now()
-		defer func() {
-			slog.Warn("callers waited for a dial to a silent peer",
-				"node", remote, "waited", 1, "wait_ms", time.Since(start).Milliseconds())
-		}()
-	}
 	return p.await(ctx, ch)
 }
 
@@ -299,12 +280,11 @@ func (p *ConnPool) markSilent(remote config.NodeID, s *silence, err error, place
 		s.since = time.Now()
 	}
 	s.err = err
-	waited := s.waiting
 	p.mu.Unlock()
 
 	if first {
 		slog.Warn("peer dial timed out, failing fast until a dial succeeds",
-			"node", remote, "waited", waited, "err", err)
+			"node", remote, "err", err)
 	}
 }
 
