@@ -201,65 +201,97 @@ func TestGetObjectFailsWhenTheRetriesAreSpent(t *testing.T) {
 	GetObject(f.mc, bc, f.ring, testCache(), f.cfg).ServeHTTP(w, objectRequest(http.MethodGet, "k", ""))
 
 	require.Equal(t, http.StatusInternalServerError, w.Code)
-	assert.Contains(t, w.Body.String(), "after 3 retries")
+	assert.Contains(t, w.Body.String(), "<Code>InternalError</Code>")
+	assert.Contains(t, w.Body.String(), "1 of 2 shards after 3 retries")
+	assert.NotContains(t, w.Body.String(), "node", "node ids belong in the gate log, not the S3 response")
 }
 
-// The wait between rounds is on the reader's clock: the read does not finish
-// until that clock moves past the backoff, and a request that ends during the
-// wait ends the read with its context error.
+// Each wait between rounds is on the reader's clock with the default jittered
+// backoff: the read does not finish until the clock moves past every one, and
+// a shard that recovers on the third reopen is read after the third wait.
 func TestShardRetryWaitsOnTheReadersClock(t *testing.T) {
 	t.Parallel()
 
-	const backoff = 300 * time.Millisecond
-	for _, cancelled := range []bool{false, true} {
-		t.Run(fmt.Sprintf("cancelled=%v", cancelled), func(t *testing.T) {
-			t.Parallel()
-			f := newWriteFixture(2, 1)
-			f.cfg.shardRetryBackoff = func(int) time.Duration { return backoff }
-			place, want, down, flaky := writeForFlakyRead(t, f, 1<<20)
-			bc := newFlakyBlob(f.bc, down, flaky, 1)
+	f := newWriteFixture(2, 1)
+	f.cfg.shardRetryBackoff = nil
+	place, want, down, flaky := writeForFlakyRead(t, f, 1<<20)
+	bc := newFlakyBlob(f.bc, down, flaky, 3)
 
-			clk := newTestClock()
-			clk.timers = make(chan time.Duration, 16)
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			type result struct {
-				got []byte
-				err error
-			}
-			done := make(chan result, 1)
-			go func() {
-				got, _, err := readObject(ctx, bc, f.cfg, testBucket, "k", place, place.Size, 0, withClock(clk))
-				done <- result{got, err}
-			}()
-
-			for d := range clk.timers {
-				if d == backoff {
-					break
-				}
-			}
-			select {
-			case res := <-done:
-				t.Fatalf("the read finished before the backoff elapsed: %v", res.err)
-			default:
-			}
-
-			if cancelled {
-				cancel()
-				res := <-done
-				require.Error(t, res.err)
-				assert.Contains(t, res.err.Error(), context.Canceled.Error())
-				assert.Equal(t, 1, bc.openCount(flaky), "no reopen after the request ended")
-
-				return
-			}
-			clk.Advance(backoff)
-			res := <-done
-			require.NoError(t, res.err)
-			assert.Equal(t, want, res.got)
-		})
+	clk := newTestClock()
+	clk.timers = make(chan time.Duration, 16)
+	type result struct {
+		got []byte
+		err error
 	}
+	done := make(chan result, 1)
+	go func() {
+		got, _, err := readObject(context.Background(), bc, f.cfg, testBucket, "k", place, place.Size, 0, withClock(clk))
+		done <- result{got, err}
+	}()
+
+	for round := range shardRetries {
+		var d time.Duration
+		for d = range clk.timers {
+			if d != hedgeDelay {
+				break
+			}
+		}
+		base := shardRetryBase << round
+		assert.GreaterOrEqual(t, d, base*8/10, "round %d", round)
+		assert.Less(t, d, base*12/10, "round %d", round)
+		select {
+		case res := <-done:
+			t.Fatalf("the read finished before the wait of round %d: %v", round, res.err)
+		default:
+		}
+		clk.Advance(d)
+	}
+	res := <-done
+	require.NoError(t, res.err)
+	assert.Equal(t, want, res.got)
+	assert.Equal(t, 4, bc.openCount(flaky))
+}
+
+// A request that ends while the reader waits between rounds ends the read with
+// its context error, and nothing is reopened after it.
+func TestShardRetryWaitEndsWithTheRequest(t *testing.T) {
+	t.Parallel()
+
+	f := newWriteFixture(2, 1)
+	f.cfg.shardRetryBackoff = nil
+	place, _, down, flaky := writeForFlakyRead(t, f, 1<<20)
+	bc := newFlakyBlob(f.bc, down, flaky, 1)
+
+	clk := newTestClock()
+	clk.timers = make(chan time.Duration, 16)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := readObject(ctx, bc, f.cfg, testBucket, "k", place, place.Size, 0, withClock(clk))
+		done <- err
+	}()
+
+	<-clk.timers
+	cancel()
+	err := <-done
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), context.Canceled.Error())
+	assert.Equal(t, 1, bc.openCount(flaky), "no reopen after the request ended")
+}
+
+// Multipart completion reads its parts with retries off: its wait would grow
+// with the upload, so a short stripe there fails at once.
+func TestNoRetryWhenTheReaderTurnsItOff(t *testing.T) {
+	t.Parallel()
+
+	f := newWriteFixture(2, 1)
+	place, _, down, flaky := writeForFlakyRead(t, f, 1<<20)
+	bc := newFlakyBlob(f.bc, down, flaky, 1)
+
+	_, _, err := readObject(context.Background(), bc, f.cfg, testBucket, "k", place, place.Size, 0, withoutShardRetry())
+	require.Error(t, err)
+	assert.Equal(t, 1, bc.openCount(flaky))
 }
 
 // The schedule is about 100, 200 and 400 ms, each scaled by 0.8 to 1.2.
@@ -316,14 +348,15 @@ func TestNoRetryForARecordWrittenBeforeStriping(t *testing.T) {
 	}
 }
 
-// A reopened shard whose body never arrives does not hold the read past the
-// request: cancelling it ends the read and closes the stream.
+// A reopened shard whose body never arrives, on the last round, does not hold
+// the read past the request: cancelling it ends the read with the context
+// error, not with spent retries, and closes the stream.
 func TestAStalledRetryEndsWithTheRequest(t *testing.T) {
 	t.Parallel()
 
 	f := newWriteFixture(2, 1)
 	place, _, down, flaky := writeForFlakyRead(t, f, 1<<20)
-	stall := &stallReopenBlob{flakyBlob: newFlakyBlob(f.bc, down, flaky, 1),
+	stall := &stallReopenBlob{flakyBlob: newFlakyBlob(f.bc, down, flaky, 3),
 		reading: make(chan struct{}), closed: make(chan struct{})}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -339,6 +372,8 @@ func TestAStalledRetryEndsWithTheRequest(t *testing.T) {
 	err := <-done
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), context.Canceled.Error())
+	assert.NotContains(t, err.Error(), "retries")
+	assert.Equal(t, 4, stall.openCount(flaky), "the stall is on the third reopen")
 	<-stall.closed
 }
 
@@ -414,6 +449,7 @@ func TestGetObjectTruncatesWhenRetriesAreSpentAfterTheHeader(t *testing.T) {
 	got, err := io.ReadAll(resp.Body)
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the client must see the body end early")
 	assert.Less(t, len(got), len(want))
+	assert.Equal(t, int64(shardRetries), gone.refused.Load(), "every round reopened the lost shard")
 }
 
 // nodeDownBlob is a cluster with one node stopped for writes and reads alike.

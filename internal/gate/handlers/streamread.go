@@ -50,6 +50,7 @@ type stripeReader struct {
 
 	// backoff is the wait before each retry round of a stripe that is short.
 	backoff func(round int) time.Duration
+	noRetry bool
 
 	// reading counts the block reads that may still be writing into the working
 	// set. The buffers are pooled, so they go back only when it is zero: a read
@@ -70,6 +71,12 @@ type stripeOption func(*stripeReader)
 
 func withClock(c clock) stripeOption {
 	return func(r *stripeReader) { r.clk = c }
+}
+
+// withoutShardRetry keeps a short stripe failing at once. Multipart completion
+// uses it: its wait would grow with the upload, and its client can retry.
+func withoutShardRetry() stripeOption {
+	return func(r *stripeReader) { r.noRetry = true }
 }
 
 // withStart begins the read at the stripe holding an object offset rather than
@@ -464,12 +471,14 @@ func (r *stripeReader) next(ctx context.Context) ([][]byte, int64, error) {
 	// open or stream and answer a moment later, so the lost shards are reopened
 	// at this stripe a bounded number of times before the read fails.
 	rounds := 0
-	retryable := r.place.BlockSize > 0
+	retryable := r.place.BlockSize > 0 && !r.noRetry
 	for ; retryable && r.held() < k && rounds < shardRetries; rounds++ {
 		if err := r.pause(ctx, r.backoff(rounds)); err != nil {
 			return nil, 0, err
 		}
-		r.retryLost(ctx, n, nodes, k, rounds+1)
+		if err := r.retryLost(ctx, n, nodes, k, rounds+1); err != nil {
+			return nil, 0, err
+		}
 	}
 	held := r.held()
 
@@ -552,10 +561,10 @@ func (r *stripeReader) pause(ctx context.Context, d time.Duration) error {
 // retryLost reopens the shards missing from the stripe in hand at its offset,
 // in index order, until the stripe holds k blocks. A shard that delivers is
 // live again for the rest of the read; one that fails stays lost.
-func (r *stripeReader) retryLost(ctx context.Context, n int64, nodes []config.NodeID, k, round int) {
+func (r *stripeReader) retryLost(ctx context.Context, n int64, nodes []config.NodeID, k, round int) error {
 	for i := range r.total {
 		if r.held() >= k {
-			return
+			return nil
 		}
 		if r.stripe[i] != nil {
 			continue
@@ -581,11 +590,12 @@ func (r *stripeReader) retryLost(ctx context.Context, n int64, nodes []config.No
 				continue
 			}
 			r.stripe[i] = r.blocks.at(i)[:n]
-			slog.InfoContext(ctx, "Shard read recovered on retry", "node", nodes[i], "index", i, "round", round)
 		case <-ctx.Done():
-			return
+			return ctx.Err()
 		}
 	}
+
+	return ctx.Err()
 }
 
 // logLost writes the gate log line for a stripe still short after its retries:

@@ -258,12 +258,15 @@ func TestAReadThatCannotAssembleFails(t *testing.T) {
 type noReopenBlob struct {
 	BlobClient
 
-	node   config.NodeID
-	opened atomic.Bool
+	node    config.NodeID
+	opened  atomic.Bool
+	refused atomic.Int64
 }
 
 func (b *noReopenBlob) Get(ctx context.Context, node config.NodeID, req blob.GetRequest) (io.ReadCloser, error) {
 	if node == b.node && b.opened.Swap(true) {
+		b.refused.Add(1)
+
 		return nil, fmt.Errorf("node %d is gone", node)
 	}
 
