@@ -3,7 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
-	"crypto/md5" //nolint:gosec // G501: the part ETag is MD5 by the S3 contract.
+	"crypto/md5"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -468,7 +468,7 @@ func TestUploadPartRidesOutATransientShardFailureWithOneNodeDown(t *testing.T) {
 		meta, _, err := storePart(ctx, f.mc, bc, f.ring, f.cfg, "b", "k", "upload-1", 1,
 			bytes.NewReader(want), int64(len(want)), nil)
 		require.NoError(t, err)
-		sum := md5.Sum(want) //nolint:gosec // G401: the part ETag is MD5 by the S3 contract.
+		sum := md5.Sum(want)
 		assert.Contains(t, meta.ETag, hex.EncodeToString(sum[:]))
 		assert.Equal(t, 3, bc.putsOn(1))
 
@@ -491,7 +491,7 @@ func TestUploadPartRidesOutATransientShardFailureWithOneNodeDown(t *testing.T) {
 		_, _, err := storePart(context.Background(), f.mc, bc, f.ring, f.cfg, "b", "k", "upload-1", 1,
 			bytes.NewReader(body), int64(len(body)), nil)
 		require.Error(t, err)
-		assert.True(t, strings.Contains(err.Error(), errShardWriteFloor.Error()), err.Error())
+		assert.Contains(t, err.Error(), errShardWriteFloor.Error())
 		assert.Equal(t, 1, bc.putsOn(1))
 	})
 }
