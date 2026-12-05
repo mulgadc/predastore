@@ -17,6 +17,10 @@ type testClock struct {
 	mu      sync.Mutex
 	now     time.Time
 	waiters []*clockWaiter
+
+	// timers, when set, is told the duration of every one-shot timer made, so
+	// a test can move the clock once the code under test is waiting on it.
+	timers chan time.Duration
 }
 
 // clockWaiter is one timer or ticker. A zero period is a one-shot timer.
@@ -54,7 +58,11 @@ func (c *testClock) add(d, period time.Duration) (<-chan time.Time, func()) {
 	c.mu.Lock()
 	w := &clockWaiter{ch: make(chan time.Time, 1), due: c.now.Add(d), period: period}
 	c.waiters = append(c.waiters, w)
+	timers := c.timers
 	c.mu.Unlock()
+	if timers != nil && period == 0 {
+		timers <- d
+	}
 
 	return w.ch, func() {
 		c.mu.Lock()

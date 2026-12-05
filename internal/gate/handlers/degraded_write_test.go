@@ -76,13 +76,13 @@ func TestDegradedWriteFailsBelowTheFloor(t *testing.T) {
 	assert.Len(t, written.missing, 2, "the error has to name every node that was missing")
 }
 
-// Off is the default, and off means the full stripe. A cluster with no repair
-// running must not quietly accumulate objects one loss from unreadable.
-func TestFullWidthIsTheDefaultAndOneNodeDownFailsTheWrite(t *testing.T) {
+// rs.degraded_writes = false means the full stripe: an operator who refuses
+// the redundancy window gets a failed write with one node down.
+func TestFullWidthWritesFailWithOneNodeDown(t *testing.T) {
 	t.Parallel()
 
 	f := newWriteFixture(2, 1)
-	require.False(t, f.cfg.DegradedWrites, "degraded writes must be opt-in")
+	f.cfg.DegradedWrites = false
 	require.Equal(t, f.cfg.TotalShards(), f.cfg.MinShards())
 
 	f.bc.failPutOn = func(index uint32) bool { return index == 1 }

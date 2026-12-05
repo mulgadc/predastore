@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -41,6 +43,13 @@ type stripeReader struct {
 	src    []io.ReadCloser
 	dead   []bool
 	clk    clock
+
+	// lastErr is each shard's latest error, kept for the log line of a stripe
+	// that stays short after its retries.
+	lastErr []error
+
+	// backoff is the wait before each retry round of a stripe that is short.
+	backoff func(round int) time.Duration
 
 	// reading counts the block reads that may still be writing into the working
 	// set. The buffers are pooled, so they go back only when it is zero: a read
@@ -93,8 +102,13 @@ func newStripeReader(
 		stripe:   make([][]byte, total),
 		src:      make([]io.ReadCloser, total),
 		dead:     make([]bool, total),
+		lastErr:  make([]error, total),
 		progress: make([]*shardProgress, total),
 		clk:      wallClock{},
+		backoff:  cfg.shardRetryBackoff,
+	}
+	if r.backoff == nil {
+		r.backoff = jitteredShardRetryDelay
 	}
 	for i := range total {
 		r.progress[i] = &shardProgress{}
@@ -293,12 +307,16 @@ func (r *stripeReader) open(ctx context.Context, index int, node config.NodeID, 
 	}
 	recordShardReadError(ctx, node, err)
 	if r.handoff != 0 && r.handoff != node {
-		if held, hErr := dial(r.handoff); hErr == nil {
+		held, hErr := dial(r.handoff)
+		if hErr == nil {
 			slog.InfoContext(ctx, "Shard served from its handoff holder",
 				"owner", node, "holder", r.handoff, "index", index)
 
 			return held, nil
 		}
+
+		// Only the owner's error classifies the failure; the holder's is text.
+		return nil, fmt.Errorf("%w; handoff holder %d: %v", err, r.handoff, hErr) //nolint:errorlint // see above.
 	}
 
 	return nil, err
@@ -320,6 +338,7 @@ func (c *cancelOnClose) Close() error {
 }
 
 func (r *stripeReader) fail(ctx context.Context, index int, node config.NodeID, err error, took time.Duration) {
+	r.lastErr[index] = err
 	if r.dead[index] {
 		return
 	}
@@ -441,6 +460,19 @@ func (r *stripeReader) next(ctx context.Context) ([][]byte, int64, error) {
 		}
 	}
 
+	// No parity is left and the stripe is still short. A live node can fail one
+	// open or stream and answer a moment later, so the lost shards are reopened
+	// at this stripe a bounded number of times before the read fails.
+	rounds := 0
+	retryable := r.place.BlockSize > 0
+	for ; retryable && r.held() < k && rounds < shardRetries; rounds++ {
+		if err := r.pause(ctx, r.backoff(rounds)); err != nil {
+			return nil, 0, err
+		}
+		r.retryLost(ctx, n, nodes, k, rounds+1)
+	}
+	held := r.held()
+
 	// A zero-length entry is how the encoder is told a shard is absent, and it
 	// keeps the buffer's capacity so the reconstruction writes back into the
 	// working set instead of allocating a block per stripe.
@@ -455,6 +487,13 @@ func (r *stripeReader) next(ctx context.Context) ([][]byte, int64, error) {
 	}
 	if missing > 0 {
 		if err := r.enc.ReconstructData(r.stripe); err != nil {
+			if rounds > 0 {
+				r.logLost(ctx, nodes, held, k)
+
+				return nil, 0, fmt.Errorf("reconstruct stripe at %d: %d of %d shards after %d retries: %w",
+					r.offset, held, k, rounds, err)
+			}
+
 			return nil, 0, fmt.Errorf("reconstruct stripe at %d: %w", r.offset, err)
 		}
 		r.reconstructed = max(r.reconstructed, missing)
@@ -463,6 +502,106 @@ func (r *stripeReader) next(ctx context.Context) ([][]byte, int64, error) {
 	r.offset += n
 
 	return r.stripe[:k], n, nil
+}
+
+// shardRetries bounds the reopen rounds for one stripe that parity cannot
+// complete. A client waiting longer is acceptable; a failed read is not.
+const shardRetries = 3
+
+// shardRetryBase is the wait before the first round. Each round doubles it.
+const shardRetryBase = 100 * time.Millisecond
+
+// shardRetryDelay is the wait before a round, with jitter in [0, 1) scaling it
+// by 0.8 to 1.2. The jitter spreads the reopens of reads that failed together,
+// as every stream on a dropped connection does.
+func shardRetryDelay(round int, jitter float64) time.Duration {
+	return time.Duration(float64(shardRetryBase<<round) * (0.8 + 0.4*jitter))
+}
+
+func jitteredShardRetryDelay(round int) time.Duration {
+	return shardRetryDelay(round, rand.Float64()) //nolint:gosec // G404: jitter, not a secret.
+}
+
+// held counts the blocks the stripe in hand has.
+func (r *stripeReader) held() int {
+	n := 0
+	for _, b := range r.stripe {
+		if b != nil {
+			n++
+		}
+	}
+
+	return n
+}
+
+// pause waits on the reader's clock, or until the request ends.
+func (r *stripeReader) pause(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	fired, stop := r.clk.NewTimer(d)
+	defer stop()
+	select {
+	case <-fired:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// retryLost reopens the shards missing from the stripe in hand at its offset,
+// in index order, until the stripe holds k blocks. A shard that delivers is
+// live again for the rest of the read; one that fails stays lost.
+func (r *stripeReader) retryLost(ctx context.Context, n int64, nodes []config.NodeID, k, round int) {
+	for i := range r.total {
+		if r.held() >= k {
+			return
+		}
+		if r.stripe[i] != nil {
+			continue
+		}
+		rc, err := r.open(ctx, i, nodes[i], r.offset)
+		if err != nil {
+			r.lastErr[i] = err
+			slog.DebugContext(ctx, "Shard retry failed", "node", nodes[i], "index", i, "round", round, "err", err)
+
+			continue
+		}
+		r.src[i], r.dead[i] = rc, false
+		results := make(chan blockResult, 1)
+		r.readBlock(ctx, i, n, results)
+		select {
+		case res := <-results:
+			if res.err != nil {
+				r.lastErr[i] = res.err
+				slog.DebugContext(ctx, "Shard retry failed", "node", nodes[i], "index", i, "round", round, "err", res.err)
+				_ = r.src[i].Close()
+				r.src[i], r.dead[i] = nil, true
+
+				continue
+			}
+			r.stripe[i] = r.blocks.at(i)[:n]
+			slog.InfoContext(ctx, "Shard read recovered on retry", "node", nodes[i], "index", i, "round", round)
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// logLost writes the gate log line for a stripe still short after its retries:
+// each missing shard with its node and latest error. The client error carries
+// none of it, since node ids do not belong in an S3 response.
+func (r *stripeReader) logLost(ctx context.Context, nodes []config.NodeID, held, k int) {
+	parts := make([]string, 0, r.total)
+	for i, b := range r.stripe {
+		if len(b) > 0 || r.lastErr[i] == nil {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("shard %d on node %d: %s: %v",
+			i, nodes[i], shardErrorReason(r.lastErr[i]), r.lastErr[i]))
+	}
+	slog.WarnContext(ctx, "Stripe short after shard retries", "offset", r.offset,
+		"held", held, "need", k, "lost", strings.Join(parts, "; "))
 }
 
 // readBlock pulls one block from a shard, recording what it delivers as it

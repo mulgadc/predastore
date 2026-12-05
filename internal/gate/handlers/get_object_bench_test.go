@@ -123,3 +123,41 @@ func heapInUse() uint64 {
 
 	return m.HeapInuse
 }
+
+// BenchmarkGetReadPathOneNodeDown is the degraded read parity covers: the node
+// holding data shard 0 is stopped, so every stripe is rebuilt from parity. The
+// shard retry must cost it nothing, since no stripe is short.
+func BenchmarkGetReadPathOneNodeDown(b *testing.B) {
+	sizes := []struct {
+		name string
+		size int64
+	}{
+		{name: "1MiB", size: 1 << 20},
+		{name: "chunk", size: 4_194_314},
+		{name: "32MiB", size: 32 << 20},
+	}
+
+	for _, sz := range sizes {
+		b.Run(sz.name, func(b *testing.B) {
+			f := newWriteFixture(2, 1)
+			ctx := context.Background()
+			objectHash := model.ObjectHash("bucket", "object.txt")
+
+			body := bytes.Repeat([]byte("x"), int(sz.size))
+			place, _, err := f.write(ctx, objectHash, bytes.NewReader(body), sz.size)
+			require.NoError(b, err)
+			down := &downBlob{fakeBlob: f.bc, down: place.DataShardNodes[0]}
+
+			b.SetBytes(sz.size)
+			b.ReportAllocs()
+			b.ResetTimer()
+
+			for range b.N {
+				r, err := newStripeReader(ctx, down, f.cfg, objectHash, place, 0)
+				require.NoError(b, err)
+				require.NoError(b, pipeObject(ctx, r, io.Discard, sz.size))
+				r.close(ctx)
+			}
+		})
+	}
+}

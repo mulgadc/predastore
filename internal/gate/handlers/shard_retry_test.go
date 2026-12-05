@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mulgadc/predastore/internal/blob"
 	"github.com/mulgadc/predastore/internal/config"
@@ -200,4 +202,297 @@ func TestGetObjectFailsWhenTheRetriesAreSpent(t *testing.T) {
 
 	require.Equal(t, http.StatusInternalServerError, w.Code)
 	assert.Contains(t, w.Body.String(), "after 3 retries")
+}
+
+// The wait between rounds is on the reader's clock: the read does not finish
+// until that clock moves past the backoff, and a request that ends during the
+// wait ends the read with its context error.
+func TestShardRetryWaitsOnTheReadersClock(t *testing.T) {
+	t.Parallel()
+
+	const backoff = 300 * time.Millisecond
+	for _, cancelled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancelled=%v", cancelled), func(t *testing.T) {
+			t.Parallel()
+			f := newWriteFixture(2, 1)
+			f.cfg.shardRetryBackoff = func(int) time.Duration { return backoff }
+			place, want, down, flaky := writeForFlakyRead(t, f, 1<<20)
+			bc := newFlakyBlob(f.bc, down, flaky, 1)
+
+			clk := newTestClock()
+			clk.timers = make(chan time.Duration, 16)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			type result struct {
+				got []byte
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				got, _, err := readObject(ctx, bc, f.cfg, testBucket, "k", place, place.Size, 0, withClock(clk))
+				done <- result{got, err}
+			}()
+
+			for d := range clk.timers {
+				if d == backoff {
+					break
+				}
+			}
+			select {
+			case res := <-done:
+				t.Fatalf("the read finished before the backoff elapsed: %v", res.err)
+			default:
+			}
+
+			if cancelled {
+				cancel()
+				res := <-done
+				require.Error(t, res.err)
+				assert.Contains(t, res.err.Error(), context.Canceled.Error())
+				assert.Equal(t, 1, bc.openCount(flaky), "no reopen after the request ended")
+
+				return
+			}
+			clk.Advance(backoff)
+			res := <-done
+			require.NoError(t, res.err)
+			assert.Equal(t, want, res.got)
+		})
+	}
+}
+
+// The schedule is about 100, 200 and 400 ms, each scaled by 0.8 to 1.2.
+func TestShardRetryDelayIsBoundedAndJittered(t *testing.T) {
+	t.Parallel()
+
+	for round, base := range []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond} {
+		lo, hi := base*8/10, base*12/10
+		assert.Equal(t, lo, shardRetryDelay(round, 0))
+		assert.Less(t, shardRetryDelay(round, 0.999999), hi)
+		for range 100 {
+			d := jitteredShardRetryDelay(round)
+			assert.GreaterOrEqual(t, d, lo)
+			assert.Less(t, d, hi)
+		}
+	}
+}
+
+// While parity covers the loss nothing is retried: the stopped node is asked
+// once and the backoff is never consulted.
+func TestNoRetryWhileParityCoversTheLoss(t *testing.T) {
+	t.Parallel()
+
+	f := newWriteFixture(2, 1)
+	var asked atomic.Int64
+	f.cfg.shardRetryBackoff = func(int) time.Duration { asked.Add(1); return 0 }
+	place, want, down, flaky := writeForFlakyRead(t, f, 3*streamBlockSize)
+	bc := newFlakyBlob(f.bc, down, flaky, 0)
+
+	got, _, err := readObject(context.Background(), bc, f.cfg, testBucket, "k", place, place.Size, 0)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+	assert.Equal(t, 1, bc.openCount(down))
+	assert.Zero(t, asked.Load(), "a loss parity covers must not wait for a retry")
+}
+
+// A record written before striping has a block equal to its shard, so a retry
+// could reread a whole shard. It is never retried, whatever the shard size.
+func TestNoRetryForARecordWrittenBeforeStriping(t *testing.T) {
+	t.Parallel()
+
+	for _, size := range []int{1 << 20, 10 << 20} {
+		t.Run(fmt.Sprintf("%d-bytes", size), func(t *testing.T) {
+			t.Parallel()
+			f := newWriteFixture(2, 1)
+			place, _, down, flaky := writeForFlakyRead(t, f, size)
+			place.BlockSize = 0
+			bc := newFlakyBlob(f.bc, down, flaky, 1)
+
+			_, _, err := readObject(context.Background(), bc, f.cfg, testBucket, "k", place, place.Size, 0)
+			require.Error(t, err)
+			assert.Equal(t, 1, bc.openCount(flaky), "a record written before striping is not reopened")
+		})
+	}
+}
+
+// A reopened shard whose body never arrives does not hold the read past the
+// request: cancelling it ends the read and closes the stream.
+func TestAStalledRetryEndsWithTheRequest(t *testing.T) {
+	t.Parallel()
+
+	f := newWriteFixture(2, 1)
+	place, _, down, flaky := writeForFlakyRead(t, f, 1<<20)
+	stall := &stallReopenBlob{flakyBlob: newFlakyBlob(f.bc, down, flaky, 1),
+		reading: make(chan struct{}), closed: make(chan struct{})}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := readObject(ctx, stall, f.cfg, testBucket, "k", place, place.Size, 0)
+		done <- err
+	}()
+
+	<-stall.reading
+	cancel()
+	err := <-done
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), context.Canceled.Error())
+	<-stall.closed
+}
+
+// stallReopenBlob serves the flaky node's reopen as a stream that delivers
+// nothing until it is closed.
+type stallReopenBlob struct {
+	*flakyBlob
+
+	reading chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (b *stallReopenBlob) Get(ctx context.Context, node config.NodeID, req blob.GetRequest) (io.ReadCloser, error) {
+	rc, err := b.flakyBlob.Get(ctx, node, req)
+	if err != nil || node != b.flaky {
+		return rc, err
+	}
+	_ = rc.Close()
+
+	return &stalledReader{blob: b}, nil
+}
+
+type stalledReader struct {
+	blob *stallReopenBlob
+}
+
+func (r *stalledReader) Read([]byte) (int, error) {
+	r.blob.once.Do(func() { close(r.blob.reading) })
+	<-r.blob.closed
+
+	return 0, io.ErrClosedPipe
+}
+
+func (r *stalledReader) Close() error {
+	select {
+	case <-r.blob.closed:
+	default:
+		close(r.blob.closed)
+	}
+
+	return nil
+}
+
+var _ BlobClient = (*stallReopenBlob)(nil)
+
+// Through the S3 surface, a stripe that stays short after the header has gone
+// ends the body short of Content-Length, and an HTTP client sees that as a
+// failed read rather than a complete object.
+func TestGetObjectTruncatesWhenRetriesAreSpentAfterTheHeader(t *testing.T) {
+	t.Parallel()
+
+	f := newWriteFixture(2, 1)
+	_, want, down, flaky := writeForFlakyRead(t, f, 5*streamBlockSize)
+	bc := newFlakyBlob(f.bc, down, flaky, 0)
+	bc.dieAfter = streamBlockSize
+	gone := &noReopenBlob{BlobClient: bc, node: flaky}
+
+	get := GetObject(f.mc, gone, f.ring, testCache(), f.cfg)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		get.ServeHTTP(w, r.WithContext(WithObject(r.Context(), model.Object{
+			Bucket: model.Bucket{Name: testBucket}, Key: "k",
+		})))
+	}))
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL + "/" + testBucket + "/k")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, int64(len(want)), resp.ContentLength)
+
+	got, err := io.ReadAll(resp.Body)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the client must see the body end early")
+	assert.Less(t, len(got), len(want))
+}
+
+// nodeDownBlob is a cluster with one node stopped for writes and reads alike.
+type nodeDownBlob struct {
+	*fakeBlob
+
+	down config.NodeID
+}
+
+func (b *nodeDownBlob) Put(ctx context.Context, node config.NodeID, req blob.PutRequest, body io.Reader) (*blob.PutResponse, error) {
+	if node == b.down {
+		return nil, fmt.Errorf("node %d is stopped", node)
+	}
+
+	return b.fakeBlob.Put(ctx, node, req, body)
+}
+
+func (b *nodeDownBlob) Commit(ctx context.Context, node config.NodeID, req blob.CommitRequest) (bool, error) {
+	if node == b.down {
+		return false, fmt.Errorf("node %d is stopped", node)
+	}
+
+	return b.fakeBlob.Commit(ctx, node, req)
+}
+
+func (b *nodeDownBlob) Get(ctx context.Context, node config.NodeID, req blob.GetRequest) (io.ReadCloser, error) {
+	if node == b.down {
+		return nil, fmt.Errorf("node %d is stopped", node)
+	}
+
+	return b.fakeBlob.Get(ctx, node, req)
+}
+
+var _ BlobClient = (*nodeDownBlob)(nil)
+
+// With the shipped defaults (degraded_writes and hinted_handoff absent), one
+// node of three stopped does not refuse writes, and every object written then
+// reads back exactly, with many requests in flight at once.
+func TestOneNodeDownWritesAndReadsManyObjectsConcurrently(t *testing.T) {
+	t.Parallel()
+
+	const objects = 32
+	f := newWriteFixture(2, 1)
+	f.cfg.DegradedWrites = config.RS{}.DegradedWritesEnabled()
+	f.cfg.HintedHandoff = config.RS{}.HintedHandoffEnabled()
+	bc := &nodeDownBlob{fakeBlob: f.bc, down: 2}
+	put := PutObject(f.mc, bc, f.ring, testCache(), f.cfg)
+	get := GetObject(f.mc, bc, f.ring, testCache(), f.cfg)
+
+	bodies := make([][]byte, objects)
+	for i := range bodies {
+		bodies[i] = randomBytes(t, 64<<10+i*4099)
+	}
+
+	var wg sync.WaitGroup
+	codes := make([]int, objects)
+	for i := range objects {
+		wg.Go(func() {
+			w := httptest.NewRecorder()
+			put.ServeHTTP(w, objectPut(fmt.Sprintf("k%d", i), bodies[i]))
+			codes[i] = w.Code
+		})
+	}
+	wg.Wait()
+	for i, code := range codes {
+		require.Equal(t, http.StatusOK, code, "PUT k%d with one node down", i)
+	}
+
+	got := make([][]byte, objects)
+	for i := range objects {
+		wg.Go(func() {
+			w := httptest.NewRecorder()
+			get.ServeHTTP(w, objectRequest(http.MethodGet, fmt.Sprintf("k%d", i), ""))
+			codes[i], got[i] = w.Code, w.Body.Bytes()
+		})
+	}
+	wg.Wait()
+	for i := range objects {
+		require.Equal(t, http.StatusOK, codes[i], "GET k%d with one node down", i)
+		assert.True(t, bytes.Equal(bodies[i], got[i]), "k%d must read back exactly", i)
+	}
 }

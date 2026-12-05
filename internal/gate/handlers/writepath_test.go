@@ -437,10 +437,14 @@ func newWriteFixture(data, parity int) writeFixture {
 		ring: placement.NewRing(nodes),
 		cfg: Config{
 			Region: "ap-southeast-2", DataShards: data, ParityShards: parity,
-			Epochs: mustEpochs(1),
+			Epochs: mustEpochs(1), shardRetryBackoff: noShardRetryWait,
 		},
 	}
 }
+
+// noShardRetryWait skips the wait between reopen rounds, so a test of what a
+// retry does needs no clock moves.
+func noShardRetryWait(int) time.Duration { return 0 }
 
 // roundTrip writes an object and reads it back through the same placement the
 // handlers record, which is the only thing that proves a write is retrievable.
