@@ -44,9 +44,9 @@ type Config struct {
 	// node would issue the same values.
 	Epochs *EpochMinter
 
-	// shardRetryBackoff replaces the jittered wait before each reopen round of
-	// a stripe parity cannot complete. Nil, as every production caller leaves
-	// it, means the default; a test sets it to skip the wait.
+	// shardRetryBackoff replaces the jittered wait before each retry round of
+	// a stripe read parity cannot complete, or of a one-stripe write below its
+	// floor. Nil, as production leaves it, means the default.
 	shardRetryBackoff func(round int) time.Duration
 
 	// NoIntentPass is set on a gate that runs no reaper. A conditional
