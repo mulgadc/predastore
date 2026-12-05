@@ -793,6 +793,7 @@ func writeHeld(ctx context.Context, p *conditionalPut, writeIntent func() error)
 	defer done()
 	result, err := pumpStripes(ctx, p.bc, cfg, p.target.hash, p.place.WriteEpoch, streams, blocks, p.body, p.place.partPlacement, lay, p.size,
 		handoffNode(p.ring, cfg, p.target.hash), refused)
+	done()
 	if err != nil {
 		return result, true, err
 	}

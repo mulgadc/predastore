@@ -19,6 +19,7 @@ import (
 	"github.com/mulgadc/predastore/internal/blob/engine"
 	"github.com/mulgadc/predastore/internal/config"
 	"github.com/mulgadc/predastore/internal/gate/model"
+	"github.com/mulgadc/predastore/internal/gate/placement"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -101,6 +102,10 @@ func (b *flakyPutBlob) Put(ctx context.Context, node config.NodeID, req blob.Put
 		<-ctx.Done()
 
 		return nil, fmt.Errorf("stream body to node %d: %w", node, ctx.Err())
+	case after == "full":
+		_, _ = io.Copy(io.Discard, io.LimitReader(body, req.Size))
+
+		return nil, fmt.Errorf("put to node %d: %w", node, engine.ErrStoreFull)
 	case after == "lose-reply":
 		if _, err := b.fakeBlob.Put(ctx, node, req, body); err != nil {
 			return nil, err
@@ -179,7 +184,7 @@ func TestWriteRidesOutATransientShardFailureWithOneNodeDown(t *testing.T) {
 	t.Parallel()
 
 	for _, midBody := range []bool{true, false} {
-		for fails := 1; fails <= shardRetries; fails++ {
+		for _, fails := range []int{1, 2, 3} {
 			t.Run(fmt.Sprintf("mid-body-%t/fails-%d", midBody, fails), func(t *testing.T) {
 				t.Parallel()
 				f, _ := retryFixture()
@@ -212,18 +217,18 @@ func TestWriteFailsWhenTheShardRetriesAreSpent(t *testing.T) {
 	t.Parallel()
 
 	f, rounds := retryFixture()
-	bc := newFlakyPutBlob(f.bc, 0, 1, shardRetries+1)
+	bc := newFlakyPutBlob(f.bc, 0, 1, 4)
 	bc.midBody = true
 
 	_, written, err := f.writeVia(context.Background(), bc, "k", randomBytes(t, chunkObjectSize))
 
 	require.ErrorIs(t, err, errShardWriteFloor)
-	assert.Contains(t, err.Error(), fmt.Sprintf("after %d retries", shardRetries))
+	assert.Contains(t, err.Error(), "after 3 retries")
 	assert.Equal(t, 1, strings.Count(err.Error(), "connection closed"),
 		"the client error names the first pass only; the retry errors go to the log")
 	assert.Equal(t, 1, written.landedCount())
-	assert.Equal(t, shardRetries+1, bc.putsOn(1), "the bound holds")
-	assert.Equal(t, int64(shardRetries), rounds.Load())
+	assert.Equal(t, 4, bc.putsOn(1), "the bound holds")
+	assert.Equal(t, int64(3), rounds.Load())
 	assert.Zero(t, f.bc.commitCalls.Load(), "a write below the floor commits nothing")
 }
 
@@ -249,20 +254,117 @@ func TestAWriteRetryWaitEndsWithTheRequest(t *testing.T) {
 func TestAStalledWriteRetryEndsWithTheRequest(t *testing.T) {
 	t.Parallel()
 
-	f, _ := retryFixture()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// One failure stalls the first retry; three stall the last, after which
+	// no backoff is left to see the request end.
+	for _, fails := range []int{1, 3} {
+		t.Run(fmt.Sprintf("fails-%d", fails), func(t *testing.T) {
+			t.Parallel()
+			f, _ := retryFixture()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			bc := newFlakyPutBlob(f.bc, 0, 1, fails)
+			bc.afterFaults = "stall"
+			go func() {
+				<-bc.stalled
+				cancel()
+			}()
+
+			_, _, err := f.writeVia(ctx, bc, "k", randomBytes(t, chunkObjectSize))
+
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Equal(t, fails+1, bc.putsOn(1), "the stalled retry is the last one sent")
+		})
+	}
+}
+
+func TestACapacityRefusalOnARetryEndsTheRetries(t *testing.T) {
+	t.Parallel()
+
+	f, rounds := retryFixture()
 	bc := newFlakyPutBlob(f.bc, 0, 1, 1)
-	bc.afterFaults = "stall"
-	go func() {
-		<-bc.stalled
-		cancel()
-	}()
+	bc.afterFaults = "full"
 
-	_, _, err := f.writeVia(ctx, bc, "k", randomBytes(t, chunkObjectSize))
+	_, _, err := f.writeVia(context.Background(), bc, "k", randomBytes(t, chunkObjectSize))
 
-	require.ErrorIs(t, err, context.Canceled)
-	assert.Equal(t, 2, bc.putsOn(1), "the stalled retry is the last one sent")
+	require.ErrorIs(t, err, errShardWriteFloor)
+	assert.Equal(t, 2, bc.putsOn(1), "a full node is not sent the shard again")
+	assert.Equal(t, int64(1), rounds.Load())
+	assert.Contains(t, err.Error(), "after 1 retries")
+	assert.NotErrorIs(t, err, engine.ErrStoreFull, "the first pass alone classifies the failure")
+}
+
+// handoffPutBlob is a four-node cluster where one owner refuses every Put and
+// the handoff node drops its first stream, then takes the shard.
+type handoffPutBlob struct {
+	*fakeBlob
+
+	owner, spare config.NodeID
+
+	mu         sync.Mutex
+	spareFails int
+	puts       map[config.NodeID]int
+	commitTo   map[uint32]config.NodeID
+}
+
+func (b *handoffPutBlob) Put(ctx context.Context, node config.NodeID, req blob.PutRequest, body io.Reader) (*blob.PutResponse, error) {
+	b.mu.Lock()
+	b.puts[node]++
+	fail := node == b.spare && b.spareFails > 0
+	if fail {
+		b.spareFails--
+	}
+	b.mu.Unlock()
+
+	switch {
+	case node == b.owner:
+		return nil, fmt.Errorf("dial node %d: peer did not answer its last dial", node)
+	case fail:
+		_, _ = io.CopyN(io.Discard, body, req.Size/2)
+
+		return nil, fmt.Errorf("stream body to node %d: connection closed", node)
+	}
+
+	return b.fakeBlob.Put(ctx, node, req, body)
+}
+
+func (b *handoffPutBlob) Commit(ctx context.Context, node config.NodeID, req blob.CommitRequest) (bool, error) {
+	b.mu.Lock()
+	b.commitTo[req.Index] = node
+	b.mu.Unlock()
+
+	return b.fakeBlob.Commit(ctx, node, req)
+}
+
+var _ BlobClient = (*handoffPutBlob)(nil)
+
+func TestAFailedHandoffIsRetriedOnTheHandoffNode(t *testing.T) {
+	t.Parallel()
+
+	f, _ := retryFixture()
+	f.cfg.DegradedWrites = false
+	f.cfg.HintedHandoff = true
+	f.ring = placement.NewRing([]config.NodeID{1, 2, 3, 4})
+	objectHash := model.ObjectHash("b", "k")
+	spare := handoffNode(f.ring, f.cfg, objectHash)
+	require.NotZero(t, spare)
+	nodes, err := f.ring.Nodes(objectHash, 3)
+	require.NoError(t, err)
+	bc := &handoffPutBlob{fakeBlob: f.bc, owner: nodes[0], spare: spare, spareFails: 1,
+		puts: map[config.NodeID]int{}, commitTo: map[uint32]config.NodeID{}}
+	want := randomBytes(t, chunkObjectSize)
+
+	place, written, err := f.writeVia(context.Background(), bc, "k", want)
+
+	require.NoError(t, err, "the full-width floor is met once the handoff node takes the shard")
+	assert.Equal(t, 1, bc.puts[nodes[0]], "the retry goes to the handoff node, not the refusing owner")
+	assert.Equal(t, 2, bc.puts[spare])
+	assert.Equal(t, []int{0}, written.handoff)
+	assert.Equal(t, spare, written.holders[0])
+	assert.Equal(t, spare, bc.commitTo[0])
+
+	got, _, err := readObject(context.Background(), f.bc, f.cfg, "b", "k", place, place.Size, spare)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
 }
 
 func TestAWriteRetryThatLosesItsReplyIsNotSentAgain(t *testing.T) {

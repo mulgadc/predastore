@@ -390,17 +390,15 @@ func streamShards(
 		return result, err
 	}
 	if lay.blockSize < lay.shardSize {
+		done()
+
 		return collectStreams(ctx, cfg, streams, result)
 	}
 
 	// One stripe: every shard is still whole in the blocks, so a shard that
 	// landed nowhere can be sent again without the client body.
 	result, shardErr := gatherStreams(ctx, streams, result)
-	stripe := make([][]byte, total)
-	for i := range stripe {
-		stripe[i] = blocks.at(i)[:lay.shardSize]
-	}
-	result, shardErr, err = resendShards(ctx, bc, cfg, objectHash, epoch, partPlacement, streams, stripe, result, shardErr)
+	result, shardErr, err = resendShards(ctx, bc, cfg, objectHash, epoch, partPlacement, streams, blocks, lay.shardSize, result, shardErr)
 	if err != nil {
 		return result, err
 	}
@@ -409,15 +407,15 @@ func streamShards(
 }
 
 // putWorkingSet takes the blocks a write encodes into and counts them as the
-// gate's in-flight write memory until done is called.
+// gate's in-flight write memory until done is first called.
 func putWorkingSet(ctx context.Context, total int, blockSize int64) (blocks *blockSet, done func()) {
 	leave := telemetry.EnterGateInflight(ctx, telemetry.GateOpPut, int64(total)*blockSize)
 	blocks = newBlockSet(total, blockSize)
 
-	return blocks, func() {
+	return blocks, sync.OnceFunc(func() {
 		blocks.release()
 		leave()
-	}
+	})
 }
 
 // resendShards sends again, at most shardRetries rounds, every shard of a
@@ -425,11 +423,15 @@ func putWorkingSet(ctx context.Context, total int, blockSize int64) (blocks *blo
 // The second error is the end of the request, which stops the retries.
 func resendShards(
 	ctx context.Context, bc BlobClient, cfg Config, objectHash [32]byte, epoch uint64, partPlacement string,
-	streams []*shardStream, stripe [][]byte, result writeResult, shardErr error,
+	streams []*shardStream, blocks *blockSet, shardSize int64, result writeResult, shardErr error,
 ) (writeResult, error, error) {
 	// A full node is not transient, so its answer stays immediate.
 	if result.landedCount() >= cfg.MinShards() || errors.Is(shardErr, engine.ErrStoreFull) || ctx.Err() != nil {
 		return result, shardErr, nil
+	}
+	stripe := make([][]byte, len(streams))
+	for i := range stripe {
+		stripe[i] = blocks.at(i)[:shardSize]
 	}
 	backoff := cfg.shardRetryBackoff
 	if backoff == nil {
@@ -442,7 +444,12 @@ func resendShards(
 			return result, shardErr, err
 		}
 		latest = resendRound(ctx, bc, objectHash, epoch, partPlacement, streams, stripe, &result, rounds+1)
-		if len(latest) == 0 {
+		if err := ctx.Err(); err != nil {
+			return result, shardErr, err
+		}
+		if len(latest) == 0 || errors.Is(errors.Join(latest...), engine.ErrStoreFull) {
+			rounds++
+
 			break
 		}
 	}
@@ -457,7 +464,7 @@ func resendShards(
 }
 
 // resendRound sends every position that landed nowhere, concurrently, to the
-// node its stream last went to. A node that took the body and gave no answer
+// node its shard last went to. A node that took the body and gave no answer
 // is ambiguous, as on the first pass: it is not sent again, and commit or abort settles it.
 func resendRound(
 	ctx context.Context, bc BlobClient, objectHash [32]byte, epoch uint64, partPlacement string,
@@ -479,6 +486,9 @@ func resendRound(
 	var wg sync.WaitGroup
 	for j, i := range pending {
 		node := streams[i].holder
+		if streams[i].retryTo != 0 {
+			node = streams[i].retryTo
+		}
 		wg.Go(func() {
 			resp, err := bc.Put(ctx, node, blob.PutRequest{
 				Key:             objectHash,
@@ -621,6 +631,10 @@ type shardStream struct {
 	pw     *io.PipeWriter
 	done   chan shardWriteOutcome
 	failed bool
+
+	// retryTo, when set, is the handoff node that took this shard's first
+	// block after its owner refused it, and then failed.
+	retryTo config.NodeID
 }
 
 func startShardStream(
@@ -739,6 +753,7 @@ func handOff(
 		if !alt.write(stripe[i]) {
 			<-alt.done
 			logShardWriteFailure(ctx, handoff, i, io.ErrClosedPipe)
+			streams[i].retryTo = handoff
 
 			continue
 		}
