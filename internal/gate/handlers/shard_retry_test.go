@@ -294,6 +294,26 @@ func TestNoRetryWhenTheReaderTurnsItOff(t *testing.T) {
 	assert.Equal(t, 1, bc.openCount(flaky))
 }
 
+// A server-side copy reads its source with retries off: one failed open on the
+// live node fails the copy, where a GET of the same object rides it out.
+func TestCopySourceReadDoesNotRetry(t *testing.T) {
+	t.Parallel()
+
+	f := newWriteFixture(2, 1)
+	f.cfg.shardRetryBackoff = func(int) time.Duration { return 0 }
+	place, _, down, flaky := writeForFlakyRead(t, f, 1<<20)
+	bc := newFlakyBlob(f.bc, down, flaky, 1)
+
+	ctx := context.Background()
+	stream, err := openCopyStream(ctx, bc, f.cfg, model.ObjectHash(testBucket, "k"),
+		place, 0, place.Size, 0, place.Size)
+	require.NoError(t, err)
+	_, err = io.Copy(io.Discard, stream)
+	stream.close(ctx)
+	require.Error(t, err)
+	assert.Equal(t, 1, bc.openCount(flaky), "the copy must not reopen the lost shard")
+}
+
 // The schedule is about 100, 200 and 400 ms, each scaled by 0.8 to 1.2.
 func TestShardRetryDelayIsBoundedAndJittered(t *testing.T) {
 	t.Parallel()
