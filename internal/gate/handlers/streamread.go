@@ -51,6 +51,9 @@ type stripeReader struct {
 	// backoff is the wait before each retry round of a stripe that is short.
 	backoff func(round int) time.Duration
 	noRetry bool
+	// retries counts the reopen rounds spent across the whole read. The budget
+	// is per request, so the added wait does not grow with the object.
+	retries int
 
 	// reading counts the block reads that may still be writing into the working
 	// set. The buffers are pooled, so they go back only when it is zero: a read
@@ -469,14 +472,15 @@ func (r *stripeReader) next(ctx context.Context) ([][]byte, int64, error) {
 
 	// No parity is left and the stripe is still short. A live node can fail one
 	// open or stream and answer a moment later, so the lost shards are reopened
-	// at this stripe a bounded number of times before the read fails.
+	// while the read's retry budget lasts. A spent budget fails the stripe.
 	rounds := 0
 	retryable := r.place.BlockSize > 0 && !r.noRetry
-	for ; retryable && r.held() < k && rounds < shardRetries; rounds++ {
-		if err := r.pause(ctx, r.backoff(rounds)); err != nil {
+	for ; retryable && r.held() < k && r.retries < shardRetries; rounds++ {
+		r.retries++
+		if err := r.pause(ctx, r.backoff(r.retries-1)); err != nil {
 			return nil, 0, err
 		}
-		if err := r.retryLost(ctx, n, nodes, k, rounds+1); err != nil {
+		if err := r.retryLost(ctx, n, nodes, k, r.retries); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -513,8 +517,8 @@ func (r *stripeReader) next(ctx context.Context) ([][]byte, int64, error) {
 	return r.stripe[:k], n, nil
 }
 
-// shardRetries bounds the reopen rounds for one stripe that parity cannot
-// complete. A client waiting longer is acceptable; a failed read is not.
+// shardRetries bounds the reopen rounds of one read, over all its stripes that
+// parity cannot complete. It bounds the added wait whatever the object size.
 const shardRetries = 3
 
 // shardRetryBase is the wait before the first round. Each round doubles it.
