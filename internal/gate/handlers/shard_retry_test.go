@@ -35,6 +35,9 @@ type flakyBlob struct {
 	// dieAfter, when positive, makes the next stream from the flaky node fail
 	// after that many bytes, once.
 	dieAfter int64
+	// dieEvery, when positive, makes every stream from the flaky node fail
+	// after that many bytes.
+	dieEvery int64
 	opens    map[config.NodeID]int
 }
 
@@ -60,6 +63,9 @@ func (b *flakyBlob) Get(ctx context.Context, node config.NodeID, req blob.GetReq
 	dieAfter := int64(0)
 	if node == b.flaky && b.dieAfter > 0 {
 		dieAfter, b.dieAfter = b.dieAfter, 0
+	}
+	if node == b.flaky && b.dieEvery > 0 {
+		dieAfter = b.dieEvery
 	}
 	b.mu.Unlock()
 
@@ -292,6 +298,23 @@ func TestNoRetryWhenTheReaderTurnsItOff(t *testing.T) {
 	_, _, err := readObject(context.Background(), bc, f.cfg, testBucket, "k", place, place.Size, 0, withoutShardRetry())
 	require.Error(t, err)
 	assert.Equal(t, 1, bc.openCount(flaky))
+}
+
+// The retry budget is per read, not per stripe. A shard stream that drops once
+// in each stripe of a five-stripe object uses the three retries on stripes 1
+// to 3, and the read then fails at stripe 4 without a fourth reopen.
+func TestShardRetryBudgetIsSharedAcrossStripes(t *testing.T) {
+	t.Parallel()
+
+	f := newWriteFixture(2, 1)
+	f.cfg.shardRetryBackoff = func(int) time.Duration { return 0 }
+	place, _, down, flaky := writeForFlakyRead(t, f, 10*streamBlockSize)
+	bc := newFlakyBlob(f.bc, down, flaky, 0)
+	bc.dieEvery = streamBlockSize
+
+	_, _, err := readObject(context.Background(), bc, f.cfg, testBucket, "k", place, place.Size, 0)
+	require.Error(t, err)
+	assert.Equal(t, 4, bc.openCount(flaky), "one open and three retries for the whole read")
 }
 
 // The schedule is about 100, 200 and 400 ms, each scaled by 0.8 to 1.2.
