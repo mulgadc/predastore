@@ -77,7 +77,7 @@ func withClock(c clock) stripeOption {
 }
 
 // withoutShardRetry keeps a short stripe failing at once. Multipart completion
-// and server-side copy use it: their wait would grow with the object.
+// uses it: it reads many parts, and its client can retry the request.
 func withoutShardRetry() stripeOption {
 	return func(r *stripeReader) { r.noRetry = true }
 }
@@ -766,10 +766,9 @@ func openCopyStream(
 		return &copyStream{pr: emptyPipe()}, nil
 	}
 
-	// Retries are off: their wait would grow with the source object, and the
-	// copy client can retry the request.
+	// The request-wide retry budget bounds the added wait, as for a GET.
 	src, err := newStripeReader(ctx, bc, cfg, objectHash, place, handoff,
-		withStart(start), withoutShardRetry())
+		withStart(start))
 	if err != nil {
 		return nil, err
 	}
