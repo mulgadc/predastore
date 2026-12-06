@@ -300,6 +300,26 @@ func TestNoRetryWhenTheReaderTurnsItOff(t *testing.T) {
 	assert.Equal(t, 1, bc.openCount(flaky))
 }
 
+// A server-side copy reads its source like a GET: one failed open on the live
+// node is retried within the budget, and the copy completes.
+func TestCopySourceReadRetriesALostShard(t *testing.T) {
+	t.Parallel()
+
+	f := newWriteFixture(2, 1)
+	f.cfg.shardRetryBackoff = func(int) time.Duration { return 0 }
+	place, _, down, flaky := writeForFlakyRead(t, f, 1<<20)
+	bc := newFlakyBlob(f.bc, down, flaky, 1)
+
+	ctx := context.Background()
+	stream, err := openCopyStream(ctx, bc, f.cfg, model.ObjectHash(testBucket, "k"),
+		place, 0, place.Size, 0, place.Size)
+	require.NoError(t, err)
+	_, err = io.Copy(io.Discard, stream)
+	stream.close(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 2, bc.openCount(flaky), "one failed open and one retry")
+}
+
 // The retry budget is per read, not per stripe. A shard stream that drops once
 // in each stripe of a five-stripe object uses the three retries on stripes 1
 // to 3, and the read then fails at stripe 4 without a fourth reopen.

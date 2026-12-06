@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -382,12 +383,176 @@ func streamShards(
 	for i := range total {
 		streams[i] = startShardStream(ctx, bc, objectHash, epoch, i, shardNodes[i], lay.shardSize, partPlacement)
 	}
-	result, err := pumpStripes(ctx, bc, cfg, objectHash, epoch, streams, body, partPlacement, lay, size, handoff, nil)
+	blocks, done := putWorkingSet(ctx, total, lay.blockSize)
+	defer done()
+	result, err := pumpStripes(ctx, bc, cfg, objectHash, epoch, streams, blocks, body, partPlacement, lay, size, handoff, nil)
+	if err != nil {
+		return result, err
+	}
+	if lay.blockSize < lay.shardSize {
+		done()
+
+		return collectStreams(ctx, cfg, streams, result)
+	}
+
+	// One stripe: every shard is still whole in the blocks, so a shard that
+	// landed nowhere can be sent again without the client body.
+	result, shardErr := gatherStreams(ctx, streams, result)
+	result, shardErr, err = resendShards(ctx, bc, cfg, objectHash, epoch, partPlacement, streams, blocks, lay.shardSize, result, shardErr)
 	if err != nil {
 		return result, err
 	}
 
-	return collectStreams(ctx, cfg, streams, result)
+	return result, shardFloorError(cfg, result, shardErr)
+}
+
+// putWorkingSet takes the blocks a write encodes into and counts them as the
+// gate's in-flight write memory until done is first called.
+func putWorkingSet(ctx context.Context, total int, blockSize int64) (blocks *blockSet, done func()) {
+	leave := telemetry.EnterGateInflight(ctx, telemetry.GateOpPut, int64(total)*blockSize)
+	blocks = newBlockSet(total, blockSize)
+
+	return blocks, sync.OnceFunc(func() {
+		blocks.release()
+		leave()
+	})
+}
+
+// resendShards sends again, at most shardRetries rounds, every shard of a
+// one-stripe write that landed nowhere, while the write is short of its floor.
+// The second error is the end of the request, which stops the retries.
+func resendShards(
+	ctx context.Context, bc BlobClient, cfg Config, objectHash [32]byte, epoch uint64, partPlacement string,
+	streams []*shardStream, blocks *blockSet, shardSize int64, result writeResult, shardErr error,
+) (writeResult, error, error) {
+	// A full node is not transient, so its answer stays immediate.
+	if result.landedCount() >= cfg.MinShards() || errors.Is(shardErr, engine.ErrStoreFull) || ctx.Err() != nil {
+		return result, shardErr, nil
+	}
+	stripe := make([][]byte, len(streams))
+	for i := range stripe {
+		stripe[i] = blocks.at(i)[:shardSize]
+	}
+	backoff := cfg.shardRetryBackoff
+	if backoff == nil {
+		backoff = jitteredShardRetryDelay
+	}
+	var latest []error
+	rounds := 0
+	for ; rounds < shardRetries && result.landedCount() < cfg.MinShards(); rounds++ {
+		if err := waitFor(ctx, backoff(rounds)); err != nil {
+			return result, shardErr, err
+		}
+		latest = resendRound(ctx, bc, objectHash, epoch, partPlacement, streams, stripe, &result, rounds+1)
+		if err := ctx.Err(); err != nil {
+			return result, shardErr, err
+		}
+		if len(latest) == 0 || errors.Is(errors.Join(latest...), engine.ErrStoreFull) {
+			rounds++
+
+			break
+		}
+	}
+	if landed := result.landedCount(); landed < cfg.MinShards() {
+		// The client error keeps the first pass only; node errors stay in the log.
+		slog.WarnContext(ctx, "Shard write still short after retries", "landed", landed,
+			"need", cfg.MinShards(), "rounds", rounds, "err", errors.Join(latest...))
+		shardErr = fmt.Errorf("%w; still short after %d retries", shardErr, rounds)
+	}
+
+	return result, shardErr, nil
+}
+
+// resendRound sends every position that landed nowhere, concurrently, to the
+// node its shard last went to. A node that took the body and gave no answer
+// is ambiguous, as on the first pass: it is not sent again, and commit or abort settles it.
+func resendRound(
+	ctx context.Context, bc BlobClient, objectHash [32]byte, epoch uint64, partPlacement string,
+	streams []*shardStream, stripe [][]byte, result *writeResult, round int,
+) []error {
+	type outcome struct {
+		index int
+		node  config.NodeID
+		resp  *blob.PutResponse
+		err   error
+	}
+	var pending []int
+	for i, landed := range result.landed {
+		if !landed && !slices.Contains(result.ambiguous, i) {
+			pending = append(pending, i)
+		}
+	}
+	outcomes := make([]outcome, len(pending))
+	var wg sync.WaitGroup
+	for j, i := range pending {
+		node := streams[i].holder
+		if streams[i].retryTo != 0 {
+			node = streams[i].retryTo
+		}
+		wg.Go(func() {
+			resp, err := bc.Put(ctx, node, blob.PutRequest{
+				Key:             objectHash,
+				Size:            int64(len(stripe[i])),
+				Index:           uint32(i), //nolint:gosec // G115: index bounded by the shard count.
+				Epoch:           epoch,
+				PartPlacement:   partPlacement,
+				ObjectPlacement: partPlacement == "",
+			}, bytes.NewReader(stripe[i]))
+			outcomes[j] = outcome{index: i, node: node, resp: resp, err: err}
+		})
+	}
+	wg.Wait()
+
+	var errs []error
+	for _, o := range outcomes {
+		owner := streams[o.index].owner
+		if o.err != nil {
+			errs = append(errs, o.err)
+			slog.DebugContext(ctx, "Shard write retry failed", "node", o.node, "index", o.index, "round", round, "err", o.err)
+			if errors.Is(o.err, blob.ErrCommitUnknown) {
+				result.ambiguous = append(result.ambiguous, o.index)
+				result.holders[o.index] = o.node
+				result.missing = deleteFirst(result.missing, owner)
+			}
+
+			continue
+		}
+		result.landed[o.index] = true
+		result.holders[o.index] = o.node
+		result.missing = deleteFirst(result.missing, owner)
+		if o.node != owner {
+			result.handoff = append(result.handoff, o.index)
+			slices.Sort(result.handoff)
+		}
+		result.poolNearFull = result.poolNearFull || o.resp.PoolNearFull
+		slog.InfoContext(ctx, "Shard write retried and landed", "node", o.node, "index", o.index,
+			"round", round, "epoch", fmt.Sprintf("%016x", epoch))
+	}
+
+	return errs
+}
+
+func deleteFirst(nodes []config.NodeID, node config.NodeID) []config.NodeID {
+	if at := slices.Index(nodes, node); at >= 0 {
+		return slices.Delete(nodes, at, at+1)
+	}
+
+	return nodes
+}
+
+// waitFor waits d, or until the request ends.
+func waitFor(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	fired, stop := wallClock{}.NewTimer(d)
+	defer stop()
+	select {
+	case <-fired:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // pumpStripes encodes the body a stripe at a time into streams that are
@@ -395,15 +560,11 @@ func streamShards(
 // position in refused, at the handoff node.
 func pumpStripes(
 	ctx context.Context, bc BlobClient, cfg Config,
-	objectHash [32]byte, epoch uint64, streams []*shardStream,
+	objectHash [32]byte, epoch uint64, streams []*shardStream, blocks *blockSet,
 	body io.Reader, partPlacement string, lay layout, size int64, handoff config.NodeID, refusedAtStart []int,
 ) (writeResult, error) {
 	total := cfg.TotalShards()
 	shardSize, blockSize := lay.shardSize, lay.blockSize
-
-	// What a write costs in memory is the working set, not the object: the
-	// stripe loop holds TotalShards blocks and the body streams through it.
-	defer telemetry.EnterGateInflight(ctx, telemetry.GateOpPut, int64(total)*blockSize)()
 
 	enc, err := reedsolomon.New(cfg.DataShards, cfg.ParityShards)
 	if err != nil {
@@ -411,11 +572,9 @@ func pumpStripes(
 		return writeResult{landed: make([]bool, total)}, err
 	}
 
-	// Every shard is written, so the whole set is taken up front. The pipes the
-	// stripe is handed to are unbuffered, so a write returns only once its bytes
-	// have been read out of the block and the next stripe may overwrite it.
-	blocks := newBlockSet(total, blockSize)
-	defer blocks.release()
+	// The pipes the stripe is handed to are unbuffered, so a write returns only
+	// once its bytes have been read out of the block and the next stripe may
+	// overwrite it.
 	stripe := make([][]byte, total)
 
 	// The body is padded so a short last stripe still encodes, and counted so a
@@ -472,6 +631,10 @@ type shardStream struct {
 	pw     *io.PipeWriter
 	done   chan shardWriteOutcome
 	failed bool
+
+	// retryTo, when set, is the handoff node that took this shard's first
+	// block after its owner refused it, and then failed.
+	retryTo config.NodeID
 }
 
 func startShardStream(
@@ -590,6 +753,7 @@ func handOff(
 		if !alt.write(stripe[i]) {
 			<-alt.done
 			logShardWriteFailure(ctx, handoff, i, io.ErrClosedPipe)
+			streams[i].retryTo = handoff
 
 			continue
 		}
@@ -617,12 +781,18 @@ func closeStreams(streams []*shardStream) {
 // assembles what the write left on the cluster.
 func collectStreams(ctx context.Context, cfg Config, streams []*shardStream, result writeResult) (writeResult, error) {
 	result, shardErr := gatherStreams(ctx, streams, result)
+
+	return result, shardFloorError(cfg, result, shardErr)
+}
+
+// shardFloorError refuses a write with fewer than MinShards positions landed.
+func shardFloorError(cfg Config, result writeResult, shardErr error) error {
 	if landed := result.landedCount(); landed < cfg.MinShards() {
-		return result, fmt.Errorf("%w: %d of %d shards durable, nodes %v unreachable: %w",
+		return fmt.Errorf("%w: %d of %d shards durable, nodes %v unreachable: %w",
 			errShardWriteFloor, landed, cfg.MinShards(), result.missing, shardErr)
 	}
 
-	return result, nil
+	return nil
 }
 
 // gatherStreams closes the live streams, waits for every put to report, and
