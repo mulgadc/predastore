@@ -318,7 +318,7 @@ func pipePart(
 ) error {
 	objectHash := model.ObjectHash(bucket, found.key)
 	reader, err := newStripeReader(ctx, bc, cfg, objectHash, found.place,
-		handoffNode(ring, cfg, objectHash))
+		handoffNode(ring, cfg, objectHash), withoutShardRetry())
 	if err != nil {
 		telemetry.RecordMultipartPartFetch(ctx, telemetry.FetchReasonShardRead)
 

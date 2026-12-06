@@ -737,6 +737,8 @@ A shard its owner cannot serve is looked for on the handoff node before it is co
 
 A `Range` request is served straight from the data shards when it is short: the data shards hold the object's own bytes, so a range inside one block is a single ranged shard read, and a range no longer than one block and no longer than 2 MiB that crosses block boundaries is one ranged read per block it touches, each read into a buffer of exactly its length. Each read is hedged: if its owner is slow or fails, the same range is rebuilt from the other shards. These direct reads do not send `X-Spx-Degraded`; the reconstruction metric counts them. A read that still fails, or a longer range, goes to the stripe reader, which reads the stripes the range touches and drops the lead-in.
 
+When a stripe is still short after every parity shard has been tried — at RS(2,1) with one node down, one more error on a live node does this — the stripe reader does not fail at once. It reopens each missing shard at the stripe it is on, about 100, 200 and 400 ms apart with ±20% jitter. The read has a budget of 3 rounds in total across all its stripes, so the added wait does not grow with the object. A shard that answers is used for the rest of the read. If the stripe is still short when the budget is spent, the read fails, and one gate log line names each missing shard, its node and its latest error. A record written before striping is not retried, because its one block is the whole shard. A shard that does not exist, such as one a write at the floor never placed, cannot be recovered this way.
+
 ## DELETE
 
 The gate loads the placement and sends `DeleteEpoch` at the placement's `WriteEpoch` to every shard position in parallel, then removes the placement record and the listing row.

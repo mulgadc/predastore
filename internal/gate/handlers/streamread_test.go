@@ -240,16 +240,40 @@ func TestAReadThatCannotAssembleFails(t *testing.T) {
 	place, _, err := f.write(ctx, objectHash, bytes.NewReader(want), int64(len(want)))
 	require.NoError(t, err)
 
-	// One data shard dies part way through and the parity that would replace it
-	// will not serve at all, which is one loss more than RS(2,1) can carry.
+	// One data shard dies part way through and will not reopen, and the parity
+	// that would replace it will not serve at all: one loss more than RS(2,1)
+	// can carry.
 	dying := &dyingBlob{fakeBlob: f.bc, dying: map[config.NodeID]int64{
 		place.DataShardNodes[0]:   streamBlockSize,
 		place.ParityShardNodes[0]: 0,
 	}}
+	gone := &noReopenBlob{BlobClient: dying, node: place.DataShardNodes[0]}
 
-	_, _, err = readObject(ctx, dying, f.cfg, "b", "k", place, place.Size, 0, frozenClock())
+	_, _, err = readObject(ctx, gone, f.cfg, "b", "k", place, place.Size, 0, frozenClock())
 	require.Error(t, err, "an object that cannot be assembled must not come back short")
 }
+
+// noReopenBlob refuses every open of one node's shard after the first, which is
+// a node that went away mid read rather than one that failed a single stream.
+type noReopenBlob struct {
+	BlobClient
+
+	node    config.NodeID
+	opened  atomic.Bool
+	refused atomic.Int64
+}
+
+func (b *noReopenBlob) Get(ctx context.Context, node config.NodeID, req blob.GetRequest) (io.ReadCloser, error) {
+	if node == b.node && b.opened.Swap(true) {
+		b.refused.Add(1)
+
+		return nil, fmt.Errorf("node %d is gone", node)
+	}
+
+	return b.BlobClient.Get(ctx, node, req)
+}
+
+var _ BlobClient = (*noReopenBlob)(nil)
 
 // The reader is the only thing that knows how much of an object is resident at
 // once, so this is where the streaming property can be stated exactly: the

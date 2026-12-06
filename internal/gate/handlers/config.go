@@ -4,6 +4,8 @@
 // route table.
 package handlers
 
+import "time"
+
 // Config is the gate's slice of the TOML config: the settings the handlers
 // read, without the topology, transport or process settings that only the
 // server assembly cares about.
@@ -18,10 +20,9 @@ type Config struct {
 	DataShards   int
 	ParityShards int
 
-	// DegradedWrites accepts a write once DataShards of the stripe are durable
-	// rather than requiring every shard, so one node down does not refuse
-	// writes. It opens a redundancy window that only repair closes, so it is
-	// off unless the operator turns it on.
+	// DegradedWrites accepts a write once DataShards of the stripe are durable,
+	// so one node down does not refuse writes; only repair closes the window.
+	// The gate sets it from rs.degraded_writes, which is on when absent.
 	DegradedWrites bool
 
 	// HintedHandoff sends a shard its owner will not take to the next node
@@ -42,6 +43,11 @@ type Config struct {
 	// one per gate process, built in server.New: a second minter for the same
 	// node would issue the same values.
 	Epochs *EpochMinter
+
+	// shardRetryBackoff replaces the jittered wait before each reopen round of
+	// a stripe parity cannot complete. Nil, as every production caller leaves
+	// it, means the default; a test sets it to skip the wait.
+	shardRetryBackoff func(round int) time.Duration
 
 	// NoIntentPass is set on a gate that runs no reaper. A conditional
 	// PutObject there answers 501, so it never leaves an intent that nothing
