@@ -116,13 +116,15 @@ func RespondAccountGateError(w http.ResponseWriter, r *http.Request, err error, 
 
 // WriteS3Error writes an S3 error response.
 func WriteS3Error(w http.ResponseWriter, r *http.Request, statusCode int, code, message string) {
-	s3error := S3Error{
-		Code:      code,
-		Message:   message,
-		RequestId: uuid.NewV4().String(),
-		HostId:    r.Host,
-	}
-	otelsetup.SetRequestErrorCode(r.Context(), code)
+	writeS3ErrorBody(w, r, statusCode, S3Error{Code: code, Message: message})
+}
+
+// writeS3ErrorBody writes an S3 error response that carries more than a code
+// and a message, filling in the request and host IDs.
+func writeS3ErrorBody(w http.ResponseWriter, r *http.Request, statusCode int, s3error S3Error) {
+	s3error.RequestId = uuid.NewV4().String()
+	s3error.HostId = r.Host
+	otelsetup.SetRequestErrorCode(r.Context(), s3error.Code)
 
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(statusCode)

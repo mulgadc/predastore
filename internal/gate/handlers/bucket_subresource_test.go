@@ -190,7 +190,7 @@ func TestGetBucketLocationIsEmptyForUsEast1(t *testing.T) {
 // removing its case and leaving the sub-resource answering as CreateBucket.
 var refusedBucketWrites = []string{
 	"policy", "acl", "encryption", "lifecycle", "publicAccessBlock",
-	"ownershipControls", "cors", "object-lock", "notification", "logging",
+	"ownershipControls", "object-lock", "notification", "logging",
 	"replication", "website", "accelerate", "requestPayment", "analytics",
 	"intelligent-tiering", "inventory", "metrics",
 }

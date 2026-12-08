@@ -57,7 +57,7 @@ func TestBucketAccessAllowed(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := bucketAccessAllowed(tt.method, tt.caller, tt.meta, tt.skipPolicyCheck)
+			got := bucketAccessAllowed(tt.method, "", tt.caller, tt.meta, tt.skipPolicyCheck)
 			assert.Equal(t, tt.want, got)
 		})
 	}

@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 
 	"github.com/mulgadc/predastore/internal/gate/model"
+	"github.com/mulgadc/predastore/internal/meta"
 )
 
 // DeleteBucket serves DELETE /{bucket}.
@@ -91,6 +93,12 @@ func DeleteBucket(mc MetaClient, cache *BucketCache) http.Handler {
 		// versioning state of the bucket that held it before.
 		if err := metaDelete(ctx, mc, model.TableBucketVersioning, bucket); err != nil {
 			slog.ErrorContext(ctx, "failed to delete bucket versioning state", "bucket", bucket, "error", err)
+		}
+
+		// The rules carry the creation time of the bucket they belong to, so a
+		// row left here is never applied; this only removes it.
+		if err := metaDelete(ctx, mc, model.TableBucketCORS, bucket); err != nil && !errors.Is(err, meta.ErrNotFound) {
+			slog.ErrorContext(ctx, "failed to delete bucket CORS configuration", "bucket", bucket, "error", err)
 		}
 
 		cache.remove(bucket)

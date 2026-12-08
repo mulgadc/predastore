@@ -56,7 +56,6 @@ func methodNotAllowed() http.Handler {
 // have. acl is absent for the same reason: every bucket has one, so there is no
 // not-configured code to return.
 var unsetControlCodes = map[string]string{
-	"cors":              "NoSuchCORSConfiguration",
 	"encryption":        "ServerSideEncryptionConfigurationNotFoundError",
 	"lifecycle":         "NoSuchLifecycleConfiguration",
 	"object-lock":       "ObjectLockConfigurationNotFoundError",
@@ -130,6 +129,9 @@ func (s *Server) s3Handlers(ring *placement.Ring) map[string]http.Handler {
 		"PutBucketTagging":        handlers.PutBucketTagging(mc, cache),
 		"GetBucketVersioning":     handlers.GetBucketVersioning(mc, cache),
 		"PutBucketVersioning":     handlers.PutBucketVersioning(mc, cache),
+		"GetBucketCors":           handlers.GetBucketCors(mc, cache),
+		"PutBucketCors":           handlers.PutBucketCors(mc, cache),
+		"DeleteBucketCors":        handlers.DeleteBucketCors(mc, cache),
 		"ListObjectVersions":      handlers.ListObjectVersions(mc, cache),
 		"DeleteBucketTagging":     handlers.DeleteBucketTagging(mc, cache),
 		"ListMultipartUploads":    handlers.ListMultipartUploads(mc, cache),

@@ -14,11 +14,11 @@ import (
 
 // bucketAccessAllowed enforces the S3 default-deny ownership invariant on top
 // of an already-allowed IAM policy decision. Same-account callers pass; the
-// public flag opens read-only anonymous access (GET/HEAD only — never writes);
+// public flag opens read-only anonymous access (see publicRead);
 // SkipPolicyCheck callers (config-defined service accounts) bypass entirely.
 // Cross-account writes require a resource-based grant (bucket policy / ACL)
 // which is not yet wired up here.
-func bucketAccessAllowed(method, callerAccountID string, meta *model.BucketMetadata, skipPolicyCheck bool) bool {
+func bucketAccessAllowed(method, action, callerAccountID string, meta *model.BucketMetadata, skipPolicyCheck bool) bool {
 	if skipPolicyCheck {
 		return true
 	}
@@ -28,11 +28,17 @@ func bucketAccessAllowed(method, callerAccountID string, meta *model.BucketMetad
 	if meta.AccountID != "" && callerAccountID == meta.AccountID {
 		return true
 	}
-	if meta.Public && (method == http.MethodGet || method == http.MethodHead) {
+	if meta.Public && publicRead(method, action) {
 		return true
 	}
 	// TODO: bucket-policy / ACL evaluation for cross-account grants.
 	return false
+}
+
+// publicRead reports whether the public flag opens a request: reads only, and
+// not the CORS rules, which AWS shows only to a caller granted s3:GetBucketCORS.
+func publicRead(method, action string) bool {
+	return (method == http.MethodGet || method == http.MethodHead) && action != "s3:GetBucketCORS"
 }
 
 // isBulkDelete reports whether a request is POST /{bucket}?delete, the batch
@@ -81,15 +87,18 @@ var bucketSubResourceActions = map[string][]struct{ query, action string }{
 		{"location", "s3:GetBucketLocation"},
 		{"tagging", "s3:GetBucketTagging"},
 		{"versioning", "s3:GetBucketVersioning"},
+		{"cors", "s3:GetBucketCORS"},
 		{"versions", "s3:ListBucketVersions"},
 		{"uploads", "s3:ListBucketMultipartUploads"},
 	},
 	http.MethodPut: {
 		{"tagging", "s3:PutBucketTagging"},
 		{"versioning", "s3:PutBucketVersioning"},
+		{"cors", "s3:PutBucketCORS"},
 	},
 	http.MethodDelete: {
 		{"tagging", "s3:PutBucketTagging"},
+		{"cors", "s3:PutBucketCORS"},
 	},
 }
 

@@ -225,6 +225,19 @@ var checksumAlgos = map[string]func() hash.Hash{
 	"x-amz-checksum-sha256":    sha256.New,
 }
 
+// Checksum returns the base64 digest of body under the x-amz-checksum-* header
+// or trailer name given in lower case, or false when the algorithm is not one
+// this package verifies.
+func Checksum(name string, body []byte) (string, bool) {
+	newHash, ok := checksumAlgos[name]
+	if !ok {
+		return "", false
+	}
+	h := newHash()
+	h.Write(body)
+	return base64.StdEncoding.EncodeToString(h.Sum(nil)), true
+}
+
 // TrailerChecksum returns the x-amz-checksum-crc64nvme trailer value if present.
 func (d *Decoder) TrailerChecksum() (string, bool) {
 	val, ok := d.trailers["x-amz-checksum-crc64nvme"]
