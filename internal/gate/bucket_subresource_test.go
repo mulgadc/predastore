@@ -88,6 +88,7 @@ func TestBucketControlWriteStaysNotImplemented(t *testing.T) {
 			[]byte("<OwnershipControls></OwnershipControls>")},
 		{"delete policy", http.MethodDelete, "/local?policy", nil},
 		{"delete lifecycle", http.MethodDelete, "/local?lifecycle", nil},
+		{"delete encryption", http.MethodDelete, "/local?encryption", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rr := serveBucketSubResource(t, tc.method, tc.target, tc.body)

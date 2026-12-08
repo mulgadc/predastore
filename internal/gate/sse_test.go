@@ -1,11 +1,13 @@
 package gate
 
 import (
+	"bytes"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/xml"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/mulgadc/predastore/internal/gate/handlers"
@@ -99,4 +101,77 @@ func TestObjectResponsesReportAES256(t *testing.T) {
 	done := g.do(http.MethodPost, "/local/multi?uploadId="+initiated.UploadId, []byte(complete), nil)
 	require.Equal(t, http.StatusOK, done.Code, "body: %s", done.Body.String())
 	assert.Equal(t, "AES256", done.Header().Get("X-Amz-Server-Side-Encryption"), "CompleteMultipartUpload")
+}
+
+// A copy or an upload refused for its encryption leaves nothing behind.
+func TestRefusedEncryptionWritesStoreNothing(t *testing.T) {
+	g := newKeyGate(t)
+	require.Equal(t, http.StatusOK, g.do(http.MethodPut, "/local/source", []byte("hello"), nil).Code)
+
+	copyHeader := sseCHeaders()
+	copyHeader.Set("X-Amz-Copy-Source", "/local/source")
+	copied := g.do(http.MethodPut, "/local/copied", nil, copyHeader)
+	require.Equal(t, http.StatusForbidden, copied.Code, "body: %s", copied.Body.String())
+	assert.Equal(t, http.StatusNotFound, g.do(http.MethodHead, "/local/copied", nil, nil).Code)
+
+	kms := http.Header{"X-Amz-Server-Side-Encryption": {"aws:kms"}}
+	created := g.do(http.MethodPost, "/local/multi?uploads", nil, kms)
+	require.Equal(t, http.StatusNotImplemented, created.Code, "body: %s", created.Body.String())
+
+	uploads := g.do(http.MethodGet, "/local?uploads", nil, nil)
+	require.Equal(t, http.StatusOK, uploads.Code, "body: %s", uploads.Body.String())
+	assert.NotContains(t, uploads.Body.String(), "<Upload>", "a refused CreateMultipartUpload must start no upload")
+}
+
+// A completion that asks for SSE-C is refused, and the upload stays open with
+// its parts, so the client can complete it without the customer key.
+func TestCompleteWithSSECLeavesTheUploadOpen(t *testing.T) {
+	g := newKeyGate(t)
+
+	created := g.do(http.MethodPost, "/local/multi?uploads", nil, nil)
+	require.Equal(t, http.StatusOK, created.Code, "body: %s", created.Body.String())
+	var initiated handlers.InitiateMultipartUploadResult
+	require.NoError(t, xml.Unmarshal(created.Body.Bytes(), &initiated))
+	upload := "/local/multi?uploadId=" + initiated.UploadId
+
+	part := g.do(http.MethodPut, "/local/multi?partNumber=1&uploadId="+initiated.UploadId, []byte("part"), nil)
+	require.Equal(t, http.StatusOK, part.Code, "body: %s", part.Body.String())
+	complete := []byte(fmt.Sprintf("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>%s</ETag></Part></CompleteMultipartUpload>",
+		part.Header().Get("ETag")))
+
+	refused := g.do(http.MethodPost, upload, complete, sseCHeaders())
+	require.Equal(t, http.StatusBadRequest, refused.Code, "body: %s", refused.Body.String())
+	assert.Contains(t, refused.Body.String(), "InvalidRequest")
+	assert.Equal(t, http.StatusNotFound, g.do(http.MethodHead, "/local/multi", nil, nil).Code)
+
+	parts := g.do(http.MethodGet, upload, nil, nil)
+	require.Equal(t, http.StatusOK, parts.Code, "body: %s", parts.Body.String())
+	assert.Contains(t, parts.Body.String(), "<PartNumber>1</PartNumber>")
+
+	done := g.do(http.MethodPost, upload, complete, nil)
+	require.Equal(t, http.StatusOK, done.Code, "body: %s", done.Body.String())
+}
+
+// S3 sends no encryption header on a 304, which carries no object.
+func TestNotModifiedHasNoSSEHeader(t *testing.T) {
+	g := newKeyGate(t)
+	put := g.do(http.MethodPut, "/local/plain", []byte("hello"), nil)
+	require.Equal(t, http.StatusOK, put.Code)
+
+	rr := g.do(http.MethodGet, "/local/plain", nil, http.Header{"If-None-Match": {put.Header().Get("ETag")}})
+	require.Equal(t, http.StatusNotModified, rr.Code)
+	assert.Empty(t, rr.Header().Get("X-Amz-Server-Side-Encryption"))
+}
+
+// Authentication answers first: an unsigned request is refused as it was
+// before, whatever encryption it asks for.
+func TestUnsignedEncryptionRequestIsRefusedByAuth(t *testing.T) {
+	g := newKeyGate(t)
+	req := httptest.NewRequest(http.MethodPut, "/private/k", bytes.NewReader([]byte("x")))
+	req.Header.Set("X-Amz-Server-Side-Encryption", "aws:kms")
+	rr := httptest.NewRecorder()
+	g.server.ServeHTTP(rr, req)
+
+	require.Equal(t, http.StatusForbidden, rr.Code, "body: %s", rr.Body.String())
+	assert.Contains(t, rr.Body.String(), "AccessDenied")
 }
