@@ -15,17 +15,17 @@ make s3-tests
 
 | | count |
 | --- | --- |
-| pass | 231 |
+| pass | 232 |
 | fail | 160 |
-| skip | 495 |
+| skip | 494 |
 | error | 0 |
 
 `skip` is two different things, and it matters which:
 
-- **The suite's own skips** (6 of the 495) — the `cloud_restore` cases, which ceph/s3-tests excludes on any implementation before predastore is ever reached.
-- **Predastore's deliberate skips** (489 of the 495, selected by `scripts/s3-tests-skips.txt`) — object lock, POST uploads, server-side encryption and encrypted copy, bucket logging, ACLs, bucket policy, lifecycle, part of versioning, cross-account bucket access, CORS and public access block. These are deselected before the run rather than executed and failed. A case only earns a line there when nobody is actively fixing it — see the header of that file for the exact bar, and `pytest_deselected` in `scripts/s3tests/predastore_cleanup.py` for how a deselected case still lands in the manifest as SKIP instead of silently vanishing.
+- **The suite's own skips** (6 of the 494) — the `cloud_restore` cases, which ceph/s3-tests excludes on any implementation before predastore is ever reached.
+- **Predastore's deliberate skips** (488 of the 494, selected by `scripts/s3-tests-skips.txt`) — object lock, POST uploads, server-side encryption and encrypted copy, bucket logging, ACLs, bucket policy, lifecycle, part of versioning, cross-account bucket access, public access block, and the CORS cases that need one of these or an RGW extension. These are deselected before the run rather than executed and failed. A case only earns a line there when nobody is actively fixing it — see the header of that file for the exact bar, and `pytest_deselected` in `scripts/s3tests/predastore_cleanup.py` for how a deselected case still lands in the manifest as SKIP instead of silently vanishing.
 
-A passing case is never one of the 489, whatever family's marker or node id would otherwise catch it. `pytest_collection_modifyitems` in `predastore_cleanup.py` computes the skip set from the file, then removes anything the committed baseline records as PASS before it deselects the rest, and prints the exception to stderr. The skip list exists to stop re-running known gaps, not to stop measuring what works. Eleven cases are held back by this guard: `test_encrypted_transfer_13b/1MB/1b/1kb` and seven `test_sse_kms_*` cases, all caught by the `encryption` marker, which ceph/s3-tests also puts on plain TLS-transfer cases. All eleven pass and stay measured.
+A passing case is never one of the 488, whatever family's marker or node id would otherwise catch it. `pytest_collection_modifyitems` in `predastore_cleanup.py` computes the skip set from the file, then removes anything the committed baseline records as PASS before it deselects the rest, and prints the exception to stderr. The skip list exists to stop re-running known gaps, not to stop measuring what works. Eleven cases are held back by this guard: `test_encrypted_transfer_13b/1MB/1b/1kb` and seven `test_sse_kms_*` cases, all caught by the `encryption` marker, which ceph/s3-tests also puts on plain TLS-transfer cases. All eleven pass and stay measured.
 
 A skip is not a pass. It means predastore has not been measured against that case in this run, on purpose.
 
@@ -49,18 +49,29 @@ What the refusal says depends on the request:
 
 | Request | Predastore |
 | --- | --- |
-| Read of an unconfigured bucket control that S3 has a "not configured" error for: `cors`, `encryption`, `lifecycle`, `object-lock`, `ownershipControls`, `policy`, `publicAccessBlock`, `replication`, `website` | 404 with S3's code for it, e.g. `NoSuchCORSConfiguration`, `ObjectLockConfigurationNotFoundError` (`internal/gate/routes.go`) |
+| Read of an unconfigured bucket control that S3 has a "not configured" error for: `encryption`, `lifecycle`, `object-lock`, `ownershipControls`, `policy`, `publicAccessBlock`, `replication`, `website` | 404 with S3's code for it, e.g. `ObjectLockConfigurationNotFoundError` (`internal/gate/routes.go`) |
 | Read of a bucket control S3 answers with a populated 200 when unset: `acl`, `notification`, `logging`, `accelerate`, `requestPayment` | `NotImplemented` |
 | Any write to an unserved control | `NotImplemented` |
 | Any unserved object sub-resource: `acl`, `tagging`, `retention`, `legal-hold`, `attributes`, `torrent`, … | `NotImplemented` |
 
 The not-configured code is the true answer, since nothing is configured and nothing can configure it, and it is the one a client can carry on from: the Terraform AWS provider reads these during refresh and treats the code as absent. A populated 200 is never synthesised, because that would claim a control predastore does not have.
 
-Served sub-resources: bucket `tagging`, `versioning`, `versions`, `location`, `uploads` and `delete`, and the multipart `uploads`/`uploadId`/`partNumber` object operations.
+Served sub-resources: bucket `cors`, `tagging`, `versioning`, `versions`, `location`, `uploads` and `delete`, and the multipart `uploads`/`uploadId`/`partNumber` object operations.
+
+### Bucket CORS
+
+`PutBucketCors`, `GetBucketCors` and `DeleteBucketCors` are served, with the validation, limits and error messages of S3. `OPTIONS` on a bucket or object answers the preflight, and a request with an `Origin` that a rule allows gets the `Access-Control-*` headers on every answer, refusals included, as on S3. Two differences from S3:
+
+| Request | S3 | Predastore |
+| --- | --- | --- |
+| Preflight to a bucket that does not exist | `403 AccessForbidden`, "CORSResponse: Bucket not found" | `403 AccessForbidden`, "CORSResponse: CORS is not enabled for this bucket". The S3 answer needs a bucket read on every unauthenticated preflight only to choose the message. |
+| `PutBucketCors` with `x-amz-checksum-sha512`, `-md5`, `-xxhash64`, `-xxhash3` or `-xxhash128` | Verified and accepted | `400 InvalidRequest` naming the algorithm. `Content-MD5` and the CRC32, CRC32C, CRC64NVME, SHA1 and SHA256 checksums are verified; the SDKs send CRC32 by default. |
+
+A gate applies a change made through another gate within 5 seconds. `GetBucketCors` always reads the stored rules.
 
 ## By area
 
-Counts from the committed baseline, `pass`/`fail` only. Each non-skipped case is counted in the first row whose selector matches its name, top to bottom, so the rows sum to the 231/160 above. An area predastore has deliberately not implemented is not here; see the next table.
+Counts from the committed baseline, `pass`/`fail` only. Each non-skipped case is counted in the first row whose selector matches its name, top to bottom, so the rows sum to the 232/160 above. An area predastore has deliberately not implemented is not here; see the next table.
 
 | Area | Pass | Fail | Selector (test name) | Note |
 | --- | --- | --- | --- | --- |
@@ -78,13 +89,14 @@ Counts from the committed baseline, `pass`/`fail` only. Each non-skipped case is
 | Object write and read | 33 | 28 | `test_object_{create,write,set_get,metadata,head,read,delete,put,anon,content}*`, `test_100_continue*`, `test_atomic_*` | Request validation and non-ASCII metadata, which S3 itself returns RFC 2047 encoded. `PutObject` of a key that contains NUL, and is otherwise valid, answers `400 BadRequest`, as on S3; a key that also is not valid UTF-8 or has a `.` or `..` segment answers `InvalidKey`. A key with another control character is stored. |
 | Raw and presigned HTTP | 9 | 10 | `test_object_raw_*`, `test_object_presigned_*`, `test_object_requestid*` | Anonymous reads and `X-Amz-Expires` bounds. |
 | Ranged GET | 5 | 1 | `test_ranged_*` | |
+| Bucket CORS | 1 | 0 | contains `cors` | The other CORS cases are deliberate skips; see the next table. |
 | Everything else | 1 | 10 | | Object ACLs, object lock, bucket policy, usage, torrent and public access block. |
 
 `test_get_undefined_public_block` is in the last row and still fails, although a `GetPublicAccessBlock` on a bucket with none set answers `NoSuchPublicAccessBlockConfiguration`. Why has not been established.
 
 ## Deliberate skips
 
-`scripts/s3-tests-skips.txt` names cases across the areas below, either by pytest marker or by node id where ceph/s3-tests has no marker for the feature. The counts are after the PASS guard described above removes anything actually passing, which is why SSE is eleven lower than its markers alone would catch. The areas are not disjoint — a bucket-policy case that also exercises SSE, or a lifecycle case that also exercises versioning's delete marker, is counted in both rows it belongs to — so the rows sum to 496 while the file skips 489 distinct cases.
+`scripts/s3-tests-skips.txt` names cases across the areas below, either by pytest marker or by node id where ceph/s3-tests has no marker for the feature. The counts are after the PASS guard described above removes anything actually passing, which is why SSE is eleven lower than its markers alone would catch. The areas are not disjoint — a bucket-policy case that also exercises SSE, or a lifecycle case that also exercises versioning's delete marker, is counted in both rows it belongs to — so the rows sum to 495 while the file skips 488 distinct cases.
 
 | Area | Cases | Selector |
 | --- | --- | --- |
@@ -96,7 +108,7 @@ Counts from the committed baseline, `pass`/`fail` only. Each non-skipped case is
 | POST object uploads | 36 | node ids |
 | Bucket and object ACLs | 35 | node ids |
 | Versioning | 20 | `marker:delete_marker` + 16 node ids |
-| CORS | 14 | node ids |
+| CORS cases that need another feature: a public-read ACL, RGW tenants, Signature V2, or RGW answers that differ from S3 | 13 | node ids |
 | Cross-account bucket access | 12 | node ids |
 | Public access block | 9 | node ids |
 
