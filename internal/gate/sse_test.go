@@ -3,9 +3,12 @@ package gate
 import (
 	"crypto/md5"
 	"encoding/base64"
+	"encoding/xml"
+	"fmt"
 	"net/http"
 	"testing"
 
+	"github.com/mulgadc/predastore/internal/gate/handlers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -74,13 +77,26 @@ func TestObjectResponsesReportAES256(t *testing.T) {
 	head := g.do(http.MethodHead, "/local/plain", nil, nil)
 	require.Equal(t, http.StatusOK, head.Code)
 	assert.Equal(t, "AES256", head.Header().Get("X-Amz-Server-Side-Encryption"), "HeadObject")
-}
 
-// No bucket encryption configuration can be read or written, so the read says
-// the operation is not implemented rather than that the bucket is unencrypted.
-func TestGetBucketEncryptionIsNotImplemented(t *testing.T) {
-	rr := serveBucketSubResource(t, http.MethodGet, "/local?encryption", nil)
+	ranged := g.do(http.MethodGet, "/local/plain", nil, http.Header{"Range": {"bytes=0-1"}})
+	require.Equal(t, http.StatusPartialContent, ranged.Code, "body: %s", ranged.Body.String())
+	assert.Equal(t, "AES256", ranged.Header().Get("X-Amz-Server-Side-Encryption"), "ranged GetObject")
 
-	require.Equal(t, http.StatusNotImplemented, rr.Code, "body: %s", rr.Body.String())
-	assert.Contains(t, rr.Body.String(), "NotImplemented")
+	copied := g.do(http.MethodPut, "/local/copied", nil, http.Header{"X-Amz-Copy-Source": {"/local/plain"}})
+	require.Equal(t, http.StatusOK, copied.Code, "body: %s", copied.Body.String())
+	assert.Equal(t, "AES256", copied.Header().Get("X-Amz-Server-Side-Encryption"), "CopyObject")
+
+	created := g.do(http.MethodPost, "/local/multi?uploads", nil, nil)
+	require.Equal(t, http.StatusOK, created.Code, "body: %s", created.Body.String())
+	var initiated handlers.InitiateMultipartUploadResult
+	require.NoError(t, xml.Unmarshal(created.Body.Bytes(), &initiated))
+
+	part := g.do(http.MethodPut, "/local/multi?partNumber=1&uploadId="+initiated.UploadId, []byte("part"), nil)
+	require.Equal(t, http.StatusOK, part.Code, "body: %s", part.Body.String())
+
+	complete := fmt.Sprintf("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>%s</ETag></Part></CompleteMultipartUpload>",
+		part.Header().Get("ETag"))
+	done := g.do(http.MethodPost, "/local/multi?uploadId="+initiated.UploadId, []byte(complete), nil)
+	require.Equal(t, http.StatusOK, done.Code, "body: %s", done.Body.String())
+	assert.Equal(t, "AES256", done.Header().Get("X-Amz-Server-Side-Encryption"), "CompleteMultipartUpload")
 }
