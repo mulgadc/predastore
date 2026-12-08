@@ -20,6 +20,7 @@ import (
 	"github.com/mulgadc/predastore/internal/config"
 	"github.com/mulgadc/predastore/internal/gate/model"
 	"github.com/mulgadc/predastore/internal/gate/placement"
+	"github.com/mulgadc/predastore/internal/transport"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -94,7 +95,7 @@ func (b *flakyPutBlob) Put(ctx context.Context, node config.NodeID, req blob.Put
 	case fail && b.midBody:
 		_, _ = io.CopyN(io.Discard, body, req.Size/2)
 
-		return nil, fmt.Errorf("stream body to node %d: connection closed: Application error 0x0 (local)", node)
+		return nil, fmt.Errorf("stream body to node %d: %w: Application error 0x0 (local)", node, transport.ErrConnClosed)
 	case fail:
 		return nil, fmt.Errorf("dial node %d: dial connection: connection refused", node)
 	case after == "stall":
