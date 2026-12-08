@@ -865,6 +865,17 @@ The master key is one 32-byte AES-256 key per cluster, loaded once at startup by
 
 Every node in a cluster must be given the same key file. Fragments sealed under one master cannot be opened under another. Rotation is out of scope for the current implementation (see §15).
 
+The S3 surface reports this as SSE-S3, which is what S3 does by default. Every object write and read returns `x-amz-server-side-encryption: AES256`, except a `304` and an error. A write that asks for an encryption predastore does not do is refused before the body is read, so nothing is stored under a weaker key than the client asked for:
+
+| Request | Answer |
+| --- | --- |
+| `x-amz-server-side-encryption: aws:kms` or `aws:kms:dsse` | `501 NotImplemented`: there is no KMS |
+| A customer-provided key (SSE-C) on a write | `403 AccessDenied`, as S3 answers on a bucket that blocks SSE-C, its default for new buckets |
+| SSE-C headers on a read or a copy source | `400 InvalidRequest`: no object is stored with SSE-C |
+| Any other algorithm value | `400 InvalidArgument` |
+
+`GetBucketEncryption` is `501 NotImplemented`, as are `PutBucketEncryption` and `DeleteBucketEncryption`. The not-configured `404` would tell a client the bucket is not encrypted.
+
 Binaries are built with `GOFIPS140=v1.0.0`, and `bluebottle/pkg/fipsboot` panics at startup if FIPS mode was turned off at runtime via `GODEBUG`.
 
 ---
