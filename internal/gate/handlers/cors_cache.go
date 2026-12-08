@@ -69,18 +69,15 @@ func (c *corsCache) get(bucket string) (*corsRecord, bool) {
 func (c *corsCache) store(bucket string, rec *corsRecord) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.entries[bucket]; !ok {
-		if len(c.entries) >= c.limit {
-			for name := range c.entries {
-				delete(c.entries, name)
-				break
-			}
+	if _, ok := c.entries[bucket]; !ok && len(c.entries) >= c.limit {
+		for name := range c.entries {
+			delete(c.entries, name)
+			break
 		}
-		// The name can be a slice of a large request line, which a held key
-		// would keep alive.
-		bucket = strings.Clone(bucket)
 	}
-	c.entries[bucket] = corsCacheEntry{rec: rec, expiry: c.now().Add(corsTTL)}
+	// The name can be a slice of a large request line, which a held key would
+	// keep alive. An assignment to a present key also replaces the stored key.
+	c.entries[strings.Clone(bucket)] = corsCacheEntry{rec: rec, expiry: c.now().Add(corsTTL)}
 }
 
 func (c *corsCache) drop(bucket string) {

@@ -139,17 +139,23 @@ func TestCORSRulesAreReadFromTheLeader(t *testing.T) {
 	assert.Nil(t, rec)
 }
 
-// A name taken from a request is copied before it is kept, so the request
-// line it was sliced from is not held for the life of the entry.
+// A name taken from a request is copied before it is kept, on the first store
+// and on a refresh, so the request line it was sliced from is not held.
 func TestCORSCacheKeepsItsOwnCopyOfTheName(t *testing.T) {
-	line := "OPTIONS /" + strings.Repeat("b", 64) + "?" + strings.Repeat("q", 1<<16)
-	name := line[9 : 9+64]
+	sliced := func() string {
+		line := "OPTIONS /" + strings.Repeat("b", 64) + "?" + strings.Repeat("q", 1<<16)
+		return line[9 : 9+64]
+	}
 	cache := cacheAt(&fakeClock{t: time.Unix(1_000_000, 0)}, maxCORSCacheEntries)
 
-	cache.store(name, nil)
+	for _, step := range []string{"first store", "refresh"} {
+		name := sliced()
+		cache.store(name, nil)
 
-	for key := range cache.entries {
-		assert.NotSame(t, unsafe.StringData(name), unsafe.StringData(key))
+		require.Len(t, cache.entries, 1, step)
+		for key := range cache.entries {
+			assert.NotSame(t, unsafe.StringData(name), unsafe.StringData(key), step)
+		}
 	}
 }
 
