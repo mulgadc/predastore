@@ -380,6 +380,7 @@ func (s *Server) sigV4AuthMiddleware(next http.Handler) http.Handler {
 					"An internal error occurred")
 				return
 			}
+			handlers.NoteResolvedBucket(r.Context(), meta)
 			// Unknown bucket — let the route handler return NoSuchBucket so
 			// existence is reported consistently with non-authenticated paths.
 			if meta != nil && !bucketAccessAllowed(method, action, credResult.AccountID, meta, credResult.SkipPolicyCheck) {
