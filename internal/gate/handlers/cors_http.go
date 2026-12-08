@@ -142,6 +142,7 @@ func CORSResponses(mc MetaClient, cache *BucketCache) func(http.Handler) http.Ha
 // corsWriter adds the CORS headers when the response status is written.
 type corsWriter struct {
 	http.ResponseWriter
+
 	apply   func(http.Header)
 	applied bool
 }

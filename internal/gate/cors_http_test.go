@@ -171,6 +171,7 @@ func TestSignedPreflightIsAnsweredTheSame(t *testing.T) {
 // countingMeta counts reads of the bucket table.
 type countingMeta struct {
 	*fakeMeta
+
 	bucketReads int
 	err         error
 }

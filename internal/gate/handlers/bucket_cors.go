@@ -3,7 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
-	"crypto/md5" //nolint:gosec // Content-MD5 is the integrity check S3 defines, not a security primitive
+	"crypto/md5"
 	"encoding/base64"
 	"encoding/gob"
 	"errors"
@@ -181,7 +181,7 @@ func requireDigest(h http.Header) error {
 				"The x-amz-checksum-"+alg+" algorithm is not supported for this request", http.StatusBadRequest)
 		}
 	}
-	if h.Get("Content-Md5") != "" {
+	if h.Get("Content-MD5") != "" {
 		return nil
 	}
 	for _, alg := range verifiedChecksums {
@@ -195,12 +195,11 @@ func requireDigest(h http.Header) error {
 
 // verifyDigest checks the body against every digest the request carries.
 func verifyDigest(h http.Header, body []byte) error {
-	if want := h.Get("Content-Md5"); want != "" {
+	if want := h.Get("Content-MD5"); want != "" {
 		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(want))
 		if err != nil || len(raw) != md5.Size {
 			return model.NewS3Error("InvalidDigest", "The Content-MD5 you specified was invalid.", http.StatusBadRequest)
 		}
-		//nolint:gosec // Content-MD5 is the integrity check S3 defines, not a security primitive
 		if sum := md5.Sum(body); !bytes.Equal(raw, sum[:]) {
 			return model.NewS3Error("BadDigest", "The Content-MD5 you specified did not match what we received.", http.StatusBadRequest)
 		}

@@ -2,7 +2,7 @@ package gate
 
 import (
 	"bytes"
-	"crypto/md5" //nolint:gosec // Content-MD5 is the integrity check S3 defines, not a security primitive
+	"crypto/md5"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -14,8 +14,8 @@ import (
 	"testing"
 
 	"github.com/mulgadc/bluebottle/pkg/iampolicy"
-	"github.com/mulgadc/predastore/internal/gate/auth"
 	"github.com/mulgadc/predastore/internal/config"
+	"github.com/mulgadc/predastore/internal/gate/auth"
 	"github.com/mulgadc/predastore/internal/gate/model"
 )
 
@@ -43,7 +43,7 @@ func benchGate(b *testing.B) *Server {
 		Blob: newMemBlob(), RS: RS{Data: 2, Parity: 1}, BlobNodeIDs: []config.NodeID{1, 2, 3},
 	})
 	doc := []byte(benchCORSDoc)
-	sum := md5.Sum(doc) //nolint:gosec // Content-MD5 is the integrity check S3 defines, not a security primitive
+	sum := md5.Sum(doc)
 	req := benchSigned(b, http.MethodPut, "/owner-bucket?cors", doc, map[string]string{
 		"Content-MD5": base64.StdEncoding.EncodeToString(sum[:])})
 	// Not checked: a build without CORS refuses the rules, and then this

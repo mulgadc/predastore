@@ -3,7 +3,7 @@ package gate
 import (
 	"bytes"
 	"context"
-	"crypto/md5" //nolint:gosec // Content-MD5 is the digest the request carries
+	"crypto/md5"
 	"encoding/base64"
 	"hash/crc32"
 	"net/http"
@@ -144,7 +144,7 @@ func crc32Of(body []byte) string {
 
 func TestPutBucketCORSDigests(t *testing.T) {
 	body := []byte(corsDoc)
-	wrongMD5 := md5.Sum([]byte("other")) //nolint:gosec // the digest S3 defines
+	wrongMD5 := md5.Sum([]byte("other"))
 	for _, tc := range []struct {
 		name    string
 		headers map[string]string
@@ -284,6 +284,7 @@ func TestBucketCORSHonoursExpectedBucketOwner(t *testing.T) {
 // standing in for a request that stalls between authorization and commit.
 type pausingMeta struct {
 	*fakeMeta
+
 	once    sync.Once
 	paused  chan struct{}
 	release chan struct{}

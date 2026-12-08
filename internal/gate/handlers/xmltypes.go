@@ -198,8 +198,8 @@ type S3Error struct {
 	Method                string `xml:"Method,omitempty"`
 	ResourceType          string `xml:"ResourceType,omitempty"`
 	MaxMessageLengthBytes int    `xml:"MaxMessageLengthBytes,omitempty"`
-	RequestId                   string   `xml:"RequestId"`
-	HostId                      string   `xml:"HostId"`
+	RequestId             string `xml:"RequestId"`
+	HostId                string `xml:"HostId"`
 }
 
 // DeleteRequest is the body of POST /{bucket}?delete. Quiet asks for the
