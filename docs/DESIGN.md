@@ -254,7 +254,7 @@ The meta replicas are a plain key-value store. The table taxonomy is the gate's 
 | `intents/<32-byte object hash><8-byte big-endian epoch>` | JSON `Intent` | The obligation of one conditional write, until every node that can hold its shards has answered. See §8, *The write intent* |
 | `epochceiling/<decimal gate node id>` | decimal milliseconds | The highest millisecond at which that gate may issue a write epoch. Only that gate writes the row, and it keeps the same value in the `epochceiling` file in its node directory. See §8, *PUT* |
 | `buckets/<name>` | gob `BucketMetadata` | Ownership, region, public flag |
-| `bucketcors/<name>` | gob `corsRecord` | The bucket's CORS rules and the creation time of the bucket they were written for. `PutBucketCors` and `DeleteBucketCors` write it in one transaction that checks the bucket record. `DeleteBucket` deletes it |
+| `bucketcors/<name>` | JSON `corsRecord` | The bucket's CORS rules and the creation time of the bucket they were written for. `PutBucketCors` and `DeleteBucketCors` write it in one transaction that checks the bucket record. `DeleteBucket` deletes it only while it holds the rules of the deleted bucket, because a new bucket of the same name can already have written its own. The gate reads it from the leader, because a follower can still hold a deleted row |
 | `multipart/<uploadID>` | gob `UploadMetadata` | The upload itself |
 | `parts/<uploadID>:<part>` | gob `PartMetadata` | One uploaded part, zero-padded to 5 digits so scans sort |
 

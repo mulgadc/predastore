@@ -129,6 +129,10 @@ func TestPutBucketCorsDigests(t *testing.T) {
 		{"crc32", map[string]string{"X-Amz-Checksum-Crc32": crc}, http.StatusOK, ""},
 		{"wrong crc32", map[string]string{"X-Amz-Checksum-Crc32": "AAAAAA=="}, http.StatusBadRequest, "BadDigest"},
 		{"sha512", map[string]string{"X-Amz-Checksum-Sha512": "AAAA"}, http.StatusBadRequest, "InvalidRequest"},
+		{"declared crc32 not sent", map[string]string{"X-Amz-Sdk-Checksum-Algorithm": "CRC32",
+			"Content-MD5": base64.StdEncoding.EncodeToString(md5Sum(body))}, http.StatusBadRequest, "InvalidRequest"},
+		{"declared crc32 sent", map[string]string{"X-Amz-Sdk-Checksum-Algorithm": "CRC32", "X-Amz-Checksum-Crc32": crc},
+			http.StatusOK, ""},
 		{"bad md5", map[string]string{"Content-MD5": "not base64"}, http.StatusBadRequest, "InvalidDigest"},
 		{"wrong md5", map[string]string{"Content-MD5": base64.StdEncoding.EncodeToString(make([]byte, md5.Size))},
 			http.StatusBadRequest, "BadDigest"},
@@ -159,4 +163,9 @@ func TestPutBucketCorsLimits(t *testing.T) {
 	rr = d.do(t, http.MethodPut, PutBucketCors, []byte("<CORSConfiguration>"))
 	assert.Equal(t, http.StatusBadRequest, rr.Code)
 	assert.Contains(t, rr.Body.String(), "<Code>MalformedXML</Code>")
+}
+
+func md5Sum(b []byte) []byte {
+	sum := md5.Sum(b)
+	return sum[:]
 }

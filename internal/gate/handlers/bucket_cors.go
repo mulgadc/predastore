@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/base64"
-	"encoding/gob"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -69,12 +69,12 @@ func PutBucketCors(mc MetaClient, cache *BucketCache) http.Handler {
 		}
 
 		rec := &corsRecord{BucketCreated: authorized.CreationDate, Rules: rules}
-		var buf bytes.Buffer
-		if err := gob.NewEncoder(&buf).Encode(rec); err != nil {
+		row, err := json.Marshal(rec)
+		if err != nil {
 			HandleError(w, r, model.NewS3Error(model.ErrInternalError, "failed to encode the CORS configuration: "+err.Error(), 500))
 			return
 		}
-		write := meta.TxnWrite{Key: []byte(TableKey(model.TableBucketCORS, bucket)), Value: buf.Bytes()}
+		write := meta.TxnWrite{Key: []byte(TableKey(model.TableBucketCORS, bucket)), Value: row}
 		if err := commitBucketControl(ctx, mc, cache, bucket, authorized, write); err != nil {
 			HandleError(w, r, err)
 			return
@@ -175,6 +175,11 @@ func commitBucketControl(ctx context.Context, mc MetaClient, cache *BucketCache,
 // requireDigest refuses a body that names no integrity check, as S3 does for
 // every configuration write, and one whose algorithm cannot be verified here.
 func requireDigest(h http.Header) error {
+	if alg := strings.ToLower(h.Get("X-Amz-Sdk-Checksum-Algorithm")); alg != "" &&
+		h.Get("X-Amz-Checksum-"+alg) == "" && h.Get("X-Amz-Trailer") == "" {
+		return model.NewS3Error(model.ErrInvalidRequest, "x-amz-sdk-checksum-algorithm specified, but no corresponding "+
+			"x-amz-checksum-* or x-amz-trailer headers were found.", http.StatusBadRequest)
+	}
 	for _, alg := range unverifiedChecksums {
 		if h.Get("X-Amz-Checksum-"+alg) != "" {
 			return model.NewS3Error(model.ErrInvalidRequest,
@@ -215,4 +220,34 @@ func verifyDigest(h http.Header, body []byte) error {
 		}
 	}
 	return nil
+}
+
+// deleteCORSRowOf removes the bucket's CORS row only while it is the row
+// written for the deleted bucket, so a new bucket of the same name keeps the
+// rules it has already been told are stored.
+func deleteCORSRowOf(ctx context.Context, mc MetaClient, bucket string, deleted *model.BucketMetadata) error {
+	if deleted == nil {
+		return nil
+	}
+	key := TableKey(model.TableBucketCORS, bucket)
+	row, err := metaLeaderGet(ctx, mc, model.TableBucketCORS, bucket)
+	if errors.Is(err, meta.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var rec corsRecord
+	if err := json.Unmarshal(row, &rec); err != nil {
+		return err
+	}
+	if !rec.boundTo(deleted) {
+		return nil
+	}
+	outcome, _, err := mc.Txn(ctx, []meta.TxnCheck{{Key: []byte(key), Value: row}},
+		[]meta.TxnWrite{{Key: []byte(key), Delete: true}})
+	if outcome == meta.TxnApplied || outcome == meta.TxnMismatch {
+		return nil
+	}
+	return fmt.Errorf("CORS row delete not applied: %w", err)
 }

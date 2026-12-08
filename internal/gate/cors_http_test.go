@@ -1,9 +1,11 @@
 package gate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -384,4 +386,66 @@ func TestUnmatchedOriginGetsNoHeaders(t *testing.T) {
 
 	assert.Empty(t, responseCORSHeaders(rr))
 	assert.Empty(t, rr.Header().Values("Vary"))
+}
+
+// A browser reads a successful transfer only when its response carries the
+// headers, so a GET and PUT that store and return bytes get them too.
+func TestSuccessfulTransfersCarryCORSHeaders(t *testing.T) {
+	g := newBlobGate(t)
+	doc := []byte(captureRulesDoc)
+	require.Equal(t, http.StatusOK, g.do(keyOwner, http.MethodPut, "/owner-bucket?cors", doc,
+		http.Header{"Content-Md5": {contentMD5(doc)}}).Code)
+	body := []byte("hello from a browser")
+	want := ruleOneHeaders(t)
+
+	signedPut := func(t *testing.T, key, from string) *http.Request {
+		req := httptest.NewRequest(http.MethodPut, "/owner-bucket/"+key, bytes.NewReader(body))
+		req.Header.Set("Origin", from)
+		signTestReq(t, req, body, keyOwner, secret, "ap-southeast-2", "s3")
+		return req
+	}
+	presignedPut := func(t *testing.T, key, from string) *http.Request {
+		req := presigned(t, http.MethodPut, "/owner-bucket/"+key, keyOwner, time.Now().UTC(), time.Hour, map[string]string{"Origin": from})
+		req.Body, req.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+		return req
+	}
+	signedGet := func(t *testing.T, key, from string) *http.Request {
+		return signedWith(t, http.MethodGet, "/owner-bucket/"+key, keyOwner, map[string]string{"Origin": from})
+	}
+	presignedGet := func(t *testing.T, key, from string) *http.Request {
+		return presigned(t, http.MethodGet, "/owner-bucket/"+key, keyOwner, time.Now().UTC(), time.Hour, map[string]string{"Origin": from})
+	}
+
+	for _, tc := range []struct {
+		name string
+		put  func(*testing.T, string, string) *http.Request
+		get  func(*testing.T, string, string) *http.Request
+	}{
+		{"signed", signedPut, signedGet},
+		{"presigned", presignedPut, presignedGet},
+	} {
+		for _, from := range []string{origin, "https://other.example"} {
+			t.Run(tc.name+" from "+from, func(t *testing.T) {
+				key := tc.name + "-" + strconv.Itoa(len(from))
+
+				rr := serve(g.server, tc.put(t, key, from))
+				require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
+				if from == origin {
+					assert.Equal(t, want, responseCORSHeaders(rr), "PUT")
+				} else {
+					// Only the "*" rule allows this origin, and only for GET.
+					assert.Empty(t, responseCORSHeaders(rr), "PUT")
+				}
+
+				rr = serve(g.server, tc.get(t, key, from))
+				require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
+				assert.Equal(t, body, rr.Body.Bytes())
+				if from == origin {
+					assert.Equal(t, want, responseCORSHeaders(rr), "GET")
+				} else {
+					assert.Equal(t, "*", rr.Header().Get("Access-Control-Allow-Origin"), "GET")
+				}
+			})
+		}
+	}
 }

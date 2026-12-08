@@ -1,10 +1,10 @@
 package handlers
 
 import (
-	"bytes"
 	"context"
-	"encoding/gob"
+	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,9 +23,10 @@ const maxCORSCacheEntries = 10000
 
 // corsRecord is the stored row: the rules, and the creation time of the bucket
 // they were written for. A config-declared bucket has no record and is zero.
+// It is stored as JSON, which keeps an explicit MaxAgeSeconds of 0.
 type corsRecord struct {
-	BucketCreated time.Time
-	Rules         []corsRule
+	BucketCreated time.Time  `json:"bucketCreated"`
+	Rules         []corsRule `json:"rules"`
 }
 
 // boundTo reports whether the rules belong to this bucket rather than to an
@@ -68,11 +69,16 @@ func (c *corsCache) get(bucket string) (*corsRecord, bool) {
 func (c *corsCache) store(bucket string, rec *corsRecord) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.entries[bucket]; !ok && len(c.entries) >= c.limit {
-		for name := range c.entries {
-			delete(c.entries, name)
-			break
+	if _, ok := c.entries[bucket]; !ok {
+		if len(c.entries) >= c.limit {
+			for name := range c.entries {
+				delete(c.entries, name)
+				break
+			}
 		}
+		// The name can be a slice of a large request line, which a held key
+		// would keep alive.
+		bucket = strings.Clone(bucket)
 	}
 	c.entries[bucket] = corsCacheEntry{rec: rec, expiry: c.now().Add(corsTTL)}
 }
@@ -102,8 +108,10 @@ func (c *corsCache) load(ctx context.Context, mc MetaClient, bucket string) (*co
 	return rec, nil
 }
 
+// readCORSRecord reads the leader: another replica can still hold a row that
+// was deleted, and caching it would apply the deleted rules again.
 func readCORSRecord(ctx context.Context, mc MetaClient, bucket string) (*corsRecord, error) {
-	data, err := metaGet(ctx, mc, model.TableBucketCORS, bucket)
+	data, err := metaLeaderGet(ctx, mc, model.TableBucketCORS, bucket)
 	if errors.Is(err, meta.ErrNotFound) {
 		return nil, nil
 	}
@@ -111,8 +119,7 @@ func readCORSRecord(ctx context.Context, mc MetaClient, bucket string) (*corsRec
 		return nil, err
 	}
 	var rec corsRecord
-	//nolint:gosec // G709: the input is state this gate wrote, not client data.
-	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&rec); err != nil {
+	if err := json.Unmarshal(data, &rec); err != nil {
 		return nil, err
 	}
 	return &rec, nil

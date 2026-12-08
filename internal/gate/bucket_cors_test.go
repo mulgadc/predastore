@@ -369,3 +369,43 @@ func TestDeleteBucketRemovesTheCORSRow(t *testing.T) {
 
 	assert.NotContains(t, mc.rows, handlers.TableKey(model.TableBucketCORS, "gone"))
 }
+
+// recreatingMeta runs onBucketDelete once, right after the bucket record named
+// by key is deleted, standing in for a new owner who takes the name while the
+// old owner's DeleteBucket is still cleaning up.
+type recreatingMeta struct {
+	*fakeMeta
+
+	key            string
+	onBucketDelete func()
+}
+
+func (m *recreatingMeta) Delete(ctx context.Context, key string) error {
+	err := m.fakeMeta.Delete(ctx, key)
+	if key == m.key && m.onBucketDelete != nil {
+		hook := m.onBucketDelete
+		m.onBucketDelete = nil
+		hook()
+	}
+	return err
+}
+
+// The new owner was told its rules are stored, so the old owner's cleanup of
+// the same name must leave them.
+func TestDeleteBucketCleanupKeepsTheNextOwnersCORSRules(t *testing.T) {
+	mc := &recreatingMeta{fakeMeta: newFakeMeta(t), key: handlers.TableKey(model.TableBuckets, "reused")}
+	server := corsServer(t, mc)
+	require.Equal(t, http.StatusOK, send(t, server, http.MethodPut, "/reused", keyOwner, nil, nil).Code)
+	require.Equal(t, http.StatusOK, putCORS(t, server, "reused", keyOwner).Code)
+
+	other := corsServer(t, mc)
+	mc.onBucketDelete = func() {
+		require.Equal(t, http.StatusOK, send(t, other, http.MethodPut, "/reused", keyOther, nil, nil).Code)
+		require.Equal(t, http.StatusOK, putCORS(t, other, "reused", keyOther).Code)
+	}
+	require.Equal(t, http.StatusNoContent, send(t, server, http.MethodDelete, "/reused", keyOwner, nil, nil).Code)
+
+	rr := send(t, other, http.MethodGet, "/reused?cors", keyOther, nil, nil)
+	require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
+	assert.Equal(t, corsDocAsReturned, strings.TrimSpace(rr.Body.String()))
+}

@@ -1,12 +1,13 @@
 package handlers
 
 import (
-	"bytes"
 	"context"
-	"encoding/gob"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/mulgadc/predastore/internal/gate/model"
 	"github.com/stretchr/testify/assert"
@@ -26,9 +27,9 @@ func cacheAt(clock *fakeClock, limit int) *corsCache {
 
 func storeCORSRow(t *testing.T, mc MetaClient, bucket string, rec corsRecord) {
 	t.Helper()
-	var buf bytes.Buffer
-	require.NoError(t, gob.NewEncoder(&buf).Encode(&rec))
-	require.NoError(t, mc.Put(context.Background(), TableKey(model.TableBucketCORS, bucket), buf.Bytes()))
+	row, err := json.Marshal(&rec)
+	require.NoError(t, err)
+	require.NoError(t, mc.Put(context.Background(), TableKey(model.TableBucketCORS, bucket), row))
 }
 
 // A change made through another gate is applied here once the cached answer
@@ -90,6 +91,10 @@ func (unreachableMeta) Get(context.Context, string) ([]byte, error) {
 	return nil, errors.New("replica unreachable")
 }
 
+func (unreachableMeta) LeaderGet(context.Context, string) ([]byte, error) {
+	return nil, errors.New("leader unreachable")
+}
+
 // A failed read is not an answer: caching it as "no rules" would strip the
 // headers from every response for a TTL after one bad read.
 func TestCORSCacheDoesNotCacheAFailedRead(t *testing.T) {
@@ -109,4 +114,56 @@ func TestCORSRecordIsBoundToItsBucket(t *testing.T) {
 	assert.False(t, rec.boundTo(&model.BucketMetadata{CreationDate: created.Add(time.Nanosecond)}))
 	assert.False(t, rec.boundTo(nil))
 	assert.True(t, (&corsRecord{}).boundTo(&model.BucketMetadata{}), "a declared bucket has no creation time")
+}
+
+// staleFollower is a store whose leader has applied a delete that a follower
+// has not.
+type staleFollower struct {
+	*fakeMeta
+
+	stale []byte
+}
+
+func (s staleFollower) Get(context.Context, string) ([]byte, error) { return s.stale, nil }
+
+// Rules deleted on the leader are not served again from a follower that is
+// behind, by the read that checks them or by the preflights after it.
+func TestCORSRulesAreReadFromTheLeader(t *testing.T) {
+	stale, err := json.Marshal(&corsRecord{Rules: captureRules})
+	require.NoError(t, err)
+	cache := cacheAt(&fakeClock{t: time.Unix(1_000_000, 0)}, maxCORSCacheEntries)
+
+	rec, err := cache.load(context.Background(), staleFollower{newFakeMeta(), stale}, "b")
+
+	require.NoError(t, err)
+	assert.Nil(t, rec)
+}
+
+// A name taken from a request is copied before it is kept, so the request
+// line it was sliced from is not held for the life of the entry.
+func TestCORSCacheKeepsItsOwnCopyOfTheName(t *testing.T) {
+	line := "OPTIONS /" + strings.Repeat("b", 64) + "?" + strings.Repeat("q", 1<<16)
+	name := line[9 : 9+64]
+	cache := cacheAt(&fakeClock{t: time.Unix(1_000_000, 0)}, maxCORSCacheEntries)
+
+	cache.store(name, nil)
+
+	for key := range cache.entries {
+		assert.NotSame(t, unsafe.StringData(name), unsafe.StringData(key))
+	}
+}
+
+// An explicit MaxAgeSeconds of 0 is a rule the client set, and it is still
+// set when the rules are read back from state.
+func TestCORSRecordKeepsAZeroMaxAge(t *testing.T) {
+	mc := newFakeMeta()
+	zero := 0
+	storeCORSRow(t, mc, "b", corsRecord{Rules: []corsRule{{AllowedOrigins: []string{originA},
+		AllowedMethods: []string{"GET"}, MaxAgeSeconds: &zero}}})
+
+	rec, err := readCORSRecord(context.Background(), mc, "b")
+
+	require.NoError(t, err)
+	require.NotNil(t, rec.Rules[0].MaxAgeSeconds)
+	assert.Equal(t, 0, *rec.Rules[0].MaxAgeSeconds)
 }

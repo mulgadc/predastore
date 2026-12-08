@@ -41,12 +41,12 @@ type corsConfiguration struct {
 // corsRule is one rule, in the element order S3 returns. The same type is
 // stored, so the stored and returned forms cannot drift.
 type corsRule struct {
-	ID             string   `xml:"ID,omitempty"`
-	AllowedOrigins []string `xml:"AllowedOrigin"`
-	AllowedMethods []string `xml:"AllowedMethod"`
-	MaxAgeSeconds  *int     `xml:"MaxAgeSeconds,omitempty"`
-	ExposeHeaders  []string `xml:"ExposeHeader"`
-	AllowedHeaders []string `xml:"AllowedHeader"`
+	ID             string   `json:"id,omitempty"             xml:"ID,omitempty"`
+	AllowedOrigins []string `json:"allowedOrigins"           xml:"AllowedOrigin"`
+	AllowedMethods []string `json:"allowedMethods"           xml:"AllowedMethod"`
+	MaxAgeSeconds  *int     `json:"maxAgeSeconds,omitempty"  xml:"MaxAgeSeconds,omitempty"`
+	ExposeHeaders  []string `json:"exposeHeaders,omitempty"  xml:"ExposeHeader"`
+	AllowedHeaders []string `json:"allowedHeaders,omitempty" xml:"AllowedHeader"`
 }
 
 // corsConfigError is a refused configuration: the S3 code and message.
