@@ -42,6 +42,9 @@ type shardFaults struct {
 	// phantom never prepares the shard: a concurrent writer publishes a newer
 	// generation on that node instead, and the put's outcome reads as unknown.
 	phantom []uint32
+	// closeOnce drains the first Put of each key at the index, then fails it
+	// as a closed connection; every later Put of it goes through.
+	closeOnce []uint32
 }
 
 // faultyBlob forwards to real blob nodes, except where the armed faults say.
@@ -56,6 +59,8 @@ type faultyBlob struct {
 	// epoch, so a test can say which generation a write released.
 	released  []blob.ReleaseRequest
 	committed map[uint64]int
+	// closed records the positions closeOnce has already failed.
+	closed map[shardID]bool
 	// readsDown are nodes that answer no read, as a restarted node that lost
 	// its row would.
 	readsDown []config.NodeID
@@ -111,6 +116,21 @@ func (f *faultyBlob) arm(s shardFaults) {
 	f.armed = s
 }
 
+// closeFirst reports whether this is the first Put of its key and index.
+func (f *faultyBlob) closeFirst(req blob.PutRequest) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id := shardID{key: req.Key, index: req.Index}
+	if f.closed[id] {
+		return false
+	}
+	if f.closed == nil {
+		f.closed = map[shardID]bool{}
+	}
+	f.closed[id] = true
+	return true
+}
+
 func (f *faultyBlob) faults() shardFaults {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -122,6 +142,9 @@ func (f *faultyBlob) Put(
 ) (*blob.PutResponse, error) {
 	armed := f.faults()
 	switch {
+	case slices.Contains(armed.closeOnce, req.Index) && f.closeFirst(req):
+		_, _ = io.Copy(io.Discard, body)
+		return nil, fmt.Errorf("stream body to node %d: %w", node, transport.ErrConnClosed)
 	case slices.Contains(armed.failPut, req.Index):
 		_, _ = io.Copy(io.Discard, body)
 		return nil, errInjected

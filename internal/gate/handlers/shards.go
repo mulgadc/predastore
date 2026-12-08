@@ -23,6 +23,7 @@ import (
 	"github.com/mulgadc/predastore/internal/gate/placement"
 	"github.com/mulgadc/predastore/internal/meta"
 	"github.com/mulgadc/predastore/internal/telemetry"
+	"github.com/mulgadc/predastore/internal/transport"
 )
 
 // ObjectToShardNodes maps an object to its shard locations. The node ids are
@@ -110,6 +111,11 @@ type writeResult struct {
 
 	// holding counts the positions whose node confirmed a held prepared row.
 	holding int
+
+	// resent names the positions a write at or above its floor sent again
+	// and landed. Their commit shares the resend's deadline, resentBy.
+	resent   []int
+	resentBy time.Time
 }
 
 func (r writeResult) landedCount() int {
@@ -426,24 +432,24 @@ func resendShards(
 	streams []*shardStream, blocks *blockSet, shardSize int64, result writeResult, shardErr error,
 ) (writeResult, error, error) {
 	// A full node is not transient, so its answer stays immediate.
-	if result.landedCount() >= cfg.MinShards() || errors.Is(shardErr, engine.ErrStoreFull) || ctx.Err() != nil {
+	if errors.Is(shardErr, engine.ErrStoreFull) || ctx.Err() != nil {
 		return result, shardErr, nil
 	}
-	stripe := make([][]byte, len(streams))
-	for i := range stripe {
-		stripe[i] = blocks.at(i)[:shardSize]
+	if result.landedCount() >= cfg.MinShards() {
+		err := resendClosed(ctx, bc, cfg, objectHash, epoch, partPlacement, streams, blocks, shardSize, &result)
+
+		return result, shardErr, err
 	}
-	backoff := cfg.shardRetryBackoff
-	if backoff == nil {
-		backoff = jitteredShardRetryDelay
-	}
+	stripe := heldStripe(blocks, len(streams), shardSize)
+	backoff := cfg.retryBackoff()
 	var latest []error
 	rounds := 0
 	for ; rounds < shardRetries && result.landedCount() < cfg.MinShards(); rounds++ {
 		if err := waitFor(ctx, backoff(rounds)); err != nil {
 			return result, shardErr, err
 		}
-		latest = resendRound(ctx, bc, objectHash, epoch, partPlacement, streams, stripe, &result, rounds+1)
+		pending := unlanded(result, func(int) bool { return true })
+		latest = resendRound(ctx, bc, objectHash, epoch, partPlacement, streams, stripe, pending, &result, rounds+1)
 		if err := ctx.Err(); err != nil {
 			return result, shardErr, err
 		}
@@ -463,24 +469,90 @@ func resendShards(
 	return result, shardErr, nil
 }
 
-// resendRound sends every position that landed nowhere, concurrently, to the
-// node its shard last went to. A node that took the body and gave no answer
-// is ambiguous, as on the first pass: it is not sent again, and commit or abort settles it.
+// shortWriteResendTimeout bounds the Put and the Commit of a shard that
+// resendClosed sends again, so the write waits a fixed time at most.
+const shortWriteResendTimeout = 2 * time.Second
+
+// resendClosed sends once more each shard of a write at or above its floor
+// whose connection closed: its node was slow or evicted, not found down. A
+// shard that misses the deadline stays missing and the write is degraded.
+func resendClosed(
+	ctx context.Context, bc BlobClient, cfg Config, objectHash [32]byte, epoch uint64, partPlacement string,
+	streams []*shardStream, blocks *blockSet, shardSize int64, result *writeResult,
+) error {
+	pending := unlanded(*result, func(i int) bool { return errors.Is(streams[i].err, transport.ErrConnClosed) })
+	if len(pending) == 0 {
+		return nil
+	}
+	if err := waitFor(ctx, cfg.retryBackoff()(0)); err != nil {
+		return err
+	}
+	bound := cfg.shortWriteResendTimeout
+	if bound <= 0 {
+		bound = shortWriteResendTimeout
+	}
+	result.resentBy = time.Now().Add(bound)
+	rctx, cancel := context.WithDeadline(ctx, result.resentBy)
+	defer cancel()
+	before := slices.Clone(result.landed)
+	errs := resendRound(rctx, bc, objectHash, epoch, partPlacement, streams,
+		heldStripe(blocks, len(streams), shardSize), pending, result, 1)
+	for _, i := range pending {
+		if result.landed[i] && !before[i] {
+			result.resent = append(result.resent, i)
+		}
+	}
+	if len(errs) > 0 {
+		slog.WarnContext(ctx, "Shard write still short after a resend", "sent", len(pending),
+			"landed", result.landedCount(), "total", cfg.TotalShards(), "err", errors.Join(errs...))
+	}
+
+	return ctx.Err()
+}
+
+// unlanded lists the positions that landed nowhere, are not ambiguous, and that keep accepts.
+func unlanded(result writeResult, keep func(int) bool) []int {
+	var pending []int
+	for i, landed := range result.landed {
+		if !landed && !slices.Contains(result.ambiguous, i) && keep(i) {
+			pending = append(pending, i)
+		}
+	}
+
+	return pending
+}
+
+// heldStripe is the whole stripe of a one-stripe write, read from its blocks.
+func heldStripe(blocks *blockSet, total int, shardSize int64) [][]byte {
+	stripe := make([][]byte, total)
+	for i := range stripe {
+		stripe[i] = blocks.at(i)[:shardSize]
+	}
+
+	return stripe
+}
+
+// retryBackoff is the wait before a retry round: the test seam, or the jittered default.
+func (c Config) retryBackoff() func(int) time.Duration {
+	if c.shardRetryBackoff != nil {
+		return c.shardRetryBackoff
+	}
+
+	return jitteredShardRetryDelay
+}
+
+// resendRound sends every pending position, concurrently, to the node its
+// shard last went to. A node that took the body and gave no answer is
+// ambiguous, as on the first pass: it is not sent again, and commit or abort settles it.
 func resendRound(
 	ctx context.Context, bc BlobClient, objectHash [32]byte, epoch uint64, partPlacement string,
-	streams []*shardStream, stripe [][]byte, result *writeResult, round int,
+	streams []*shardStream, stripe [][]byte, pending []int, result *writeResult, round int,
 ) []error {
 	type outcome struct {
 		index int
 		node  config.NodeID
 		resp  *blob.PutResponse
 		err   error
-	}
-	var pending []int
-	for i, landed := range result.landed {
-		if !landed && !slices.Contains(result.ambiguous, i) {
-			pending = append(pending, i)
-		}
 	}
 	outcomes := make([]outcome, len(pending))
 	var wg sync.WaitGroup
@@ -635,6 +707,9 @@ type shardStream struct {
 	// retryTo, when set, is the handoff node that took this shard's first
 	// block after its owner refused it, and then failed.
 	retryTo config.NodeID
+
+	// err is the latest failure from the node a resend would go to.
+	err error
 }
 
 func startShardStream(
@@ -751,9 +826,10 @@ func handOff(
 		alt := startShardStream(ctx, bc, objectHash, epoch, i, handoff, shardSize, partPlacement)
 		alt.owner = streams[i].owner
 		if !alt.write(stripe[i]) {
-			<-alt.done
+			outcome := <-alt.done
 			logShardWriteFailure(ctx, handoff, i, io.ErrClosedPipe)
 			streams[i].retryTo = handoff
+			streams[i].err = outcome.err
 
 			continue
 		}
@@ -810,6 +886,9 @@ func gatherStreams(ctx context.Context, streams []*shardStream, result writeResu
 	for i, s := range streams {
 		result.holders[i] = s.holder
 		outcome := <-s.done
+		if s.retryTo == 0 {
+			s.err = outcome.err
+		}
 		if outcome.err != nil {
 			failures = append(failures, outcome.err)
 			if errors.Is(outcome.err, engine.ErrStoreFull) {
@@ -900,7 +979,13 @@ func commitShards(
 ) (superseded int, err error) {
 	var lost, durable atomic.Int64
 	forEachShard(*written, func(index int, node config.NodeID) {
-		overtaken, err := bc.Commit(ctx, node, blob.CommitRequest{
+		cctx := ctx
+		if slices.Contains(written.resent, index) {
+			var cancel context.CancelFunc
+			cctx, cancel = context.WithDeadline(ctx, written.resentBy)
+			defer cancel()
+		}
+		overtaken, err := bc.Commit(cctx, node, blob.CommitRequest{
 			Key:   objectHash,
 			Index: uint32(index), //nolint:gosec // G115: index bounded by DataShards + ParityShards (small uint).
 			Epoch: place.WriteEpoch,

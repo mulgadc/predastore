@@ -80,6 +80,32 @@ func BenchmarkPutObjectRealStoreDegraded(b *testing.B) {
 	}
 }
 
+// BenchmarkPutObjectRealStoreClosedConnection is an RS(2,1) write whose first
+// Put of one shard fails on a closed connection, at the common chunk size and
+// the largest one-stripe object. The backoff before the resend is skipped.
+func BenchmarkPutObjectRealStoreClosedConnection(b *testing.B) {
+	for _, sz := range []struct {
+		name string
+		size int
+	}{{"4MiB", 4 << 20}, {"8MiB", 8 << 20}} {
+		b.Run("rs-2-1/"+sz.name, func(b *testing.B) {
+			quietLogs(b)
+			g := newRealStoreGate(b, rsProfiles[0])
+			g.cfg.shardRetryBackoff = noShardRetryWait
+			g.bc.arm(shardFaults{closeOnce: []uint32{1}})
+			body := bytes.Repeat([]byte("x"), sz.size)
+			b.SetBytes(int64(sz.size))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				if rr := g.put(fmt.Sprintf("k%09d", i), body); rr.Code != http.StatusOK {
+					b.Fatalf("put: %d %s", rr.Code, rr.Body.String())
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkPutObjectSilentHolder is an RS(2,1) write while one holder takes
 // dials and never answers them. The first PUT waits out one dial and marks the
 // holder silent; each timed PUT then fails fast to it and writes at the floor.

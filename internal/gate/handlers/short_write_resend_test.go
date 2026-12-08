@@ -7,7 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mulgadc/predastore/internal/blob"
+	"github.com/mulgadc/predastore/internal/config"
 	"github.com/mulgadc/predastore/internal/gate/model"
+	"github.com/mulgadc/predastore/internal/gate/placement"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -70,6 +73,7 @@ func TestAStalledResendAtTheFloorIsBounded(t *testing.T) {
 	t.Parallel()
 
 	f, _ := retryFixture()
+	f.cfg.shortWriteResendTimeout = 50 * time.Millisecond
 	bc := newFlakyPutBlob(f.bc, noNodeDown, 1, 1)
 	bc.midBody = true
 	bc.afterFaults = "stall"
@@ -124,4 +128,96 @@ func TestPutObjectLandsFullWidthAfterAClosedConnection(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Empty(t, w.Header().Get(degradedWriteHeader), "the write is full width")
 	assert.Equal(t, 2, bc.putsOn(1))
+}
+
+func TestAClosedConnectionAboveTheFloorIsSentAgain(t *testing.T) {
+	t.Parallel()
+
+	f := newWriteFixture(3, 2)
+	f.cfg.DegradedWrites = true
+	require.Equal(t, 3, f.cfg.MinShards())
+	bc := newFlakyPutBlob(f.bc, noNodeDown, 1, 1)
+	bc.midBody = true
+
+	place, written, err := f.writeVia(context.Background(), bc, "k", randomBytes(t, chunkObjectSize))
+
+	require.NoError(t, err)
+	assert.Equal(t, 5, written.landedCount(), "4 of 5 is above the floor and still short")
+	assert.Equal(t, 2, bc.putsOn(1))
+	f.assertFullWidth(t, model.ObjectHash("b", "k"), place)
+}
+
+func TestAClosedHandoffConnectionIsSentAgainToTheHandoffNode(t *testing.T) {
+	t.Parallel()
+
+	f, _ := retryFixture()
+	f.cfg.HintedHandoff = true
+	f.ring = placement.NewRing([]config.NodeID{1, 2, 3, 4})
+	objectHash := model.ObjectHash("b", "k")
+	spare := handoffNode(f.ring, f.cfg, objectHash)
+	require.NotZero(t, spare)
+	nodes, err := f.ring.Nodes(objectHash, 3)
+	require.NoError(t, err)
+	bc := &handoffPutBlob{fakeBlob: f.bc, owner: nodes[0], spare: spare, spareFails: 1,
+		puts: map[config.NodeID]int{}, commitTo: map[uint32]config.NodeID{}}
+
+	_, written, err := f.writeVia(context.Background(), bc, "k", randomBytes(t, chunkObjectSize))
+
+	require.NoError(t, err)
+	assert.Equal(t, 3, written.landedCount())
+	assert.Equal(t, 1, bc.puts[nodes[0]], "the owner refused the dial: it is down, not slow")
+	assert.Equal(t, 2, bc.puts[spare], "the handoff node's connection closed, so it gets the resend")
+	assert.Equal(t, []int{0}, written.handoff)
+	assert.Equal(t, spare, bc.commitTo[0])
+}
+
+// stalledCommitBlob is a flakyPutBlob whose Commit of one position waits until
+// its context ends, as a node that takes the shard and then stalls does.
+type stalledCommitBlob struct {
+	*flakyPutBlob
+
+	index uint32
+}
+
+func (b *stalledCommitBlob) Commit(ctx context.Context, node config.NodeID, req blob.CommitRequest) (bool, error) {
+	if req.Index == b.index {
+		<-ctx.Done()
+
+		return false, ctx.Err()
+	}
+
+	return b.flakyPutBlob.Commit(ctx, node, req)
+}
+
+var _ BlobClient = (*stalledCommitBlob)(nil)
+
+func TestAStalledCommitOfAResentShardIsBounded(t *testing.T) {
+	t.Parallel()
+
+	f, _ := retryFixture()
+	f.cfg.shortWriteResendTimeout = 50 * time.Millisecond
+	flaky := newFlakyPutBlob(f.bc, noNodeDown, 1, 1)
+	flaky.midBody = true
+	bc := &stalledCommitBlob{flakyPutBlob: flaky, index: 1}
+
+	type outcome struct {
+		written writeResult
+		err     error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		_, written, err := f.writeVia(context.Background(), bc, "k", randomBytes(t, chunkObjectSize))
+		done <- outcome{written, err}
+	}()
+
+	// The request never ends, so only the resend deadline can end the commit.
+	select {
+	case got := <-done:
+		require.NoError(t, got.err)
+		assert.Equal(t, 2, flaky.putsOn(1), "the resend landed")
+		assert.Equal(t, 2, got.written.committed)
+		assert.True(t, got.written.degraded())
+	case <-time.After(time.Minute):
+		t.Fatal("a stalled commit of a resent shard held the write past its bound")
+	}
 }

@@ -322,7 +322,7 @@ func (b *handoffPutBlob) Put(ctx context.Context, node config.NodeID, req blob.P
 	case fail:
 		_, _ = io.CopyN(io.Discard, body, req.Size/2)
 
-		return nil, fmt.Errorf("stream body to node %d: connection closed", node)
+		return nil, fmt.Errorf("stream body to node %d: %w", node, transport.ErrConnClosed)
 	}
 
 	return b.fakeBlob.Put(ctx, node, req, body)
