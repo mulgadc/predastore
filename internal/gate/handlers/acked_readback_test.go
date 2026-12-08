@@ -61,6 +61,10 @@ type faultyBlob struct {
 	committed map[uint64]int
 	// closed records the positions closeOnce has already failed.
 	closed map[shardID]bool
+	// evict, when set, drops the gate's connection to a node; closeOnce calls
+	// it once until the next newBatch, as one stall eviction does.
+	evict   func(config.NodeID)
+	evicted bool
 	// readsDown are nodes that answer no read, as a restarted node that lost
 	// its row would.
 	readsDown []config.NodeID
@@ -116,6 +120,25 @@ func (f *faultyBlob) arm(s shardFaults) {
 	f.armed = s
 }
 
+// evictOnce drops the connection to node, the first time since newBatch.
+func (f *faultyBlob) evictOnce(node config.NodeID) {
+	f.mu.Lock()
+	evict := f.evict
+	first := !f.evicted
+	f.evicted = true
+	f.mu.Unlock()
+	if evict != nil && first {
+		evict(node)
+	}
+}
+
+// newBatch lets the next closeOnce failure evict a connection again.
+func (f *faultyBlob) newBatch() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.evicted = false
+}
+
 // closeFirst reports whether this is the first Put of its key and index.
 func (f *faultyBlob) closeFirst(req blob.PutRequest) bool {
 	f.mu.Lock()
@@ -144,6 +167,7 @@ func (f *faultyBlob) Put(
 	switch {
 	case slices.Contains(armed.closeOnce, req.Index) && f.closeFirst(req):
 		_, _ = io.Copy(io.Discard, body)
+		f.evictOnce(node)
 		return nil, fmt.Errorf("stream body to node %d: %w", node, transport.ErrConnClosed)
 	case slices.Contains(armed.failPut, req.Index):
 		_, _ = io.Copy(io.Discard, body)
@@ -186,6 +210,7 @@ func (f *faultyBlob) Commit(ctx context.Context, node config.NodeID, req blob.Co
 // transport. Only metadata is faked: meta quorum is not what these tests ask.
 type realStoreGate struct {
 	mc    *fakeMeta
+	pool  *rpc.ConnPool
 	bc    *faultyBlob
 	ring  *placement.Ring
 	cfg   Config
@@ -260,6 +285,7 @@ func newRealStoreGate(t testing.TB, p rsProfile) *realStoreGate {
 	// The production profile: degraded writes and hinted handoff on.
 	return &realStoreGate{
 		mc:   newFakeMeta(),
+		pool: pool,
 		bc:   &faultyBlob{BlobClient: client, epochs: epochs},
 		ring: placement.NewRing(ids),
 		cfg: Config{

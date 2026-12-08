@@ -2,12 +2,16 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/mulgadc/predastore/internal/config"
 )
 
 // quietLogs discards logging for one benchmark. The blob stores log as they
@@ -107,6 +111,45 @@ func BenchmarkPutObjectRealStoreClosedConnection(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkPutObjectClosedConnectionBurst is a batch of concurrent RS(2,1)
+// chunk writes when the gate evicts its connection to one holder: the first
+// failure drops the connection, and every write resends on the new one.
+func BenchmarkPutObjectClosedConnectionBurst(b *testing.B) {
+	const batch = 8
+	quietLogs(b)
+	g := newRealStoreGate(b, rsProfiles[0])
+	g.cfg.shardRetryBackoff = noShardRetryWait
+	g.bc.evict = func(node config.NodeID) {
+		if c, err := g.pool.Dial(context.Background(), node); err == nil {
+			g.pool.Evict(c)
+		}
+	}
+	g.bc.arm(shardFaults{closeOnce: []uint32{1}})
+	body := bytes.Repeat([]byte("x"), 4<<20)
+	var short, failed atomic.Int64
+	b.SetBytes(batch * int64(len(body)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		g.bc.newBatch()
+		var wg sync.WaitGroup
+		for j := range batch {
+			wg.Go(func() {
+				rr := g.put(fmt.Sprintf("k%09d-%d", i, j), body)
+				switch {
+				case rr.Code != http.StatusOK:
+					failed.Add(1)
+				case rr.Header().Get(degradedWriteHeader) != "":
+					short.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+	}
+	b.ReportMetric(float64(short.Load())/float64(b.N), "short/batch")
+	b.ReportMetric(float64(failed.Load())/float64(b.N), "failed/batch")
 }
 
 // BenchmarkPutObjectSilentHolder is an RS(2,1) write while one holder takes
