@@ -31,6 +31,10 @@ type BucketCache struct {
 	declared map[string]bool
 
 	versioning map[string]versioningEntry
+
+	// cors is the CORS rule cache. It is a separate type under its own lock,
+	// and is held here only so every handler that needs it can reach it.
+	cors *corsCache
 }
 
 // NewBucketCache seeds the cache from the config-defined buckets.
@@ -43,6 +47,7 @@ func NewBucketCache(configured []BucketConfig) *BucketCache {
 		entries:    append([]BucketConfig(nil), configured...),
 		declared:   declared,
 		versioning: map[string]versioningEntry{},
+		cors:       newCORSCache(),
 	}
 }
 
@@ -81,7 +86,6 @@ func (c *BucketCache) add(name, region, accountID string, public bool) {
 // remove drops a deleted bucket from the cache.
 func (c *BucketCache) remove(name string) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	kept := make([]BucketConfig, 0, len(c.entries))
 	for _, b := range c.entries {
 		if b.Name != name {
@@ -90,6 +94,8 @@ func (c *BucketCache) remove(name string) {
 	}
 	c.entries = kept
 	delete(c.versioning, name)
+	c.mu.Unlock()
+	c.cors.drop(name)
 }
 
 // versioningTTL bounds how long a gate may act on a versioning status another

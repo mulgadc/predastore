@@ -57,7 +57,7 @@ func withSignTime(t time.Time) func(*signOpts) {
 // the AWS SDK SigV4 signer. body may be nil for body-less requests
 // (sha256.Sum256(nil) is the empty SHA-256 the server expects). Fails the
 // test on signer error.
-func signTestReq(t *testing.T, req *http.Request, body []byte,
+func signTestReq(t testing.TB, req *http.Request, body []byte,
 	accessKey, secret, region, service string, opts ...func(*signOpts)) {
 	t.Helper()
 	o := signOpts{signingTime: time.Now().UTC()}
@@ -117,14 +117,14 @@ func (fakeBlob) Release(context.Context, config.NodeID, blob.ReleaseRequest) err
 // newTestGate builds a gate through the production constructor, filling in
 // what New requires and a test rarely cares about: a loadable TLS pair and the
 // two cluster clients. The reaper is on, as the product default is.
-func newTestGate(t *testing.T, cfg Config) *Server {
+func newTestGate(t testing.TB, cfg Config) *Server {
 	t.Helper()
 	cfg.Reaper.Enabled = true
 	return newTestGateAsSet(t, cfg)
 }
 
 // newTestGateAsSet is newTestGate with the reaper setting left as cfg has it.
-func newTestGateAsSet(t *testing.T, cfg Config) *Server {
+func newTestGateAsSet(t testing.TB, cfg Config) *Server {
 	t.Helper()
 	if cfg.TLSCert == "" {
 		cfg.TLSCert, cfg.TLSKey, _ = testcerts.Generate(t)

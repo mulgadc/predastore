@@ -242,9 +242,8 @@ func (s *Server) sigV4AuthMiddleware(next http.Handler) http.Handler {
 		method := r.Method
 		bucket, key := requestBucketKey(r.Context())
 
-		publicBucketAccess := s.cfg.validatePublicBucketPermission(method, bucket)
-
 		action := s3Action(r, bucket, key)
+		publicBucketAccess := s.cfg.validatePublicBucketPermission(method, action, bucket)
 		authorityRequested := method == http.MethodGet && action == "s3:ListBucket" && r.Header.Get(handlers.MapHeadReadModeHeader) != ""
 		restoreTransferEncoding(r)
 		// Parse recognizes both header-authed and presigned requests; only a request with
@@ -381,9 +380,10 @@ func (s *Server) sigV4AuthMiddleware(next http.Handler) http.Handler {
 					"An internal error occurred")
 				return
 			}
+			handlers.NoteResolvedBucket(r.Context(), meta)
 			// Unknown bucket — let the route handler return NoSuchBucket so
 			// existence is reported consistently with non-authenticated paths.
-			if meta != nil && !bucketAccessAllowed(method, credResult.AccountID, meta, credResult.SkipPolicyCheck) {
+			if meta != nil && !bucketAccessAllowed(method, action, credResult.AccountID, meta, credResult.SkipPolicyCheck) {
 				slog.WarnContext(r.Context(), "Cross-account bucket access denied",
 					"accessKeyID", accessKey,
 					"callerAccountID", credResult.AccountID,
@@ -465,7 +465,7 @@ func (s *Server) copySourceReadable(w http.ResponseWriter, r *http.Request, cred
 	if meta == nil {
 		return true
 	}
-	if !bucketAccessAllowed(http.MethodGet, cred.AccountID, meta, cred.SkipPolicyCheck) {
+	if !bucketAccessAllowed(http.MethodGet, action, cred.AccountID, meta, cred.SkipPolicyCheck) {
 		slog.WarnContext(r.Context(), "Cross-account copy source denied",
 			"callerAccountID", cred.AccountID, "bucketAccountID", meta.AccountID, "bucket", bucket)
 		handlers.WriteS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied")

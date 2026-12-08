@@ -163,9 +163,11 @@ The gate is the S3 implementation, not a front end onto one. It erasure codes, p
 
 1. **Global middleware**, registered before chi has matched, so none of it may read a bucket or key: OTel HTTP instrumentation, panic recovery, and `StripSlashes` (S3 accepts `PUT /bucket/` as `PUT /bucket`; only chi's routing context is rewritten, so SigV4 still sees the URI the client signed).
 2. **Route match**, into one of three groups — no resource, a bucket, or an object.
+   `OPTIONS` on a bucket or object is not in these groups. It is the CORS preflight: it resolves the resource, reads only the bucket's CORS rules, and answers. It passes through no auth and no throttle, because a browser sends it with no credentials. A bucket that does not exist answers as one with no rules, so a preflight never reads a bucket record.
 3. **Resource resolution**, as inline middleware inside each group: the bucket or object is validated and put on the context. Everything downstream authorizes and acts on that one resolved resource, so the subject checked and the subject acted on cannot diverge. A malformed name answers `InvalidBucketName` or `InvalidKey`, never `AccessDenied`, since this runs before authentication.
-4. **Auth**: public-bucket short-circuit for GET and HEAD, then SigV4 verification, then IAM policy evaluation, then the cross-account bucket-ownership check.
-5. **Throttling**, keyed by account and action — after auth, so the limit counts against the authenticated account.
+4. **CORS response headers**: a request with an `Origin` that a bucket rule allows gets the `Access-Control-*` headers on its response, whatever the outcome, refusals included, as on S3. The rules come from a cache held for 5 s. The rules are not applied when they were written for an earlier bucket of the same name.
+5. **Auth**: public-bucket short-circuit for GET and HEAD, then SigV4 verification, then IAM policy evaluation, then the cross-account bucket-ownership check. `GetBucketCors` is never public.
+6. **Throttling**, keyed by account and action — after auth, so the limit counts against the authenticated account.
 
 ## Serving
 
@@ -252,6 +254,7 @@ The meta replicas are a plain key-value store. The table taxonomy is the gate's 
 | `intents/<32-byte object hash><8-byte big-endian epoch>` | JSON `Intent` | The obligation of one conditional write, until every node that can hold its shards has answered. See §8, *The write intent* |
 | `epochceiling/<decimal gate node id>` | decimal milliseconds | The highest millisecond at which that gate may issue a write epoch. Only that gate writes the row, and it keeps the same value in the `epochceiling` file in its node directory. See §8, *PUT* |
 | `buckets/<name>` | gob `BucketMetadata` | Ownership, region, public flag |
+| `bucketcors/<name>` | JSON `corsRecord` | The bucket's CORS rules and the creation time of the bucket they were written for. `PutBucketCors` and `DeleteBucketCors` write it in one transaction that checks the bucket record. `DeleteBucket` deletes it only while it holds the rules of the deleted bucket, because a new bucket of the same name can already have written its own. The gate reads it from the leader, because a follower can still hold a deleted row |
 | `multipart/<uploadID>` | gob `UploadMetadata` | The upload itself |
 | `parts/<uploadID>:<part>` | gob `PartMetadata` | One uploaded part, zero-padded to 5 digits so scans sort |
 
@@ -889,7 +892,8 @@ Standalone operators must install the cluster CA into the host trust store befor
 - **`If-Match` writes** need `s3:GetObject` on the destination as well as `s3:PutObject`, as on AWS, because the answer reveals the current ETag. The check runs on the routed `PutObject` only, under identity and endpoint policy, before any condition is evaluated, and a caller without it gets `403 AccessDenied` whether the key exists or not. `If-None-Match` needs only `s3:PutObject`.
 - **Copy sources** are authorized as reads: `CopyObject` and `UploadPartCopy` need `s3:GetObject` on the source, or `s3:GetObjectVersion` when it names a version, under identity policy, the source bucket's ownership and any endpoint policy, as on AWS.
 - **Multipart operations** carry their own actions where AWS names one: `s3:ListMultipartUploadParts`, `s3:AbortMultipartUpload` and `s3:ListBucketMultipartUploads`.
-- **Public buckets** short-circuit authentication for GET and HEAD only; everything else still requires a signature, and listing buckets is never public.
+- **Public buckets** short-circuit authentication for GET and HEAD only; everything else still requires a signature, and listing buckets and `GetBucketCors` are never public.
+- **CORS preflights** (`OPTIONS`) need no signature, as on S3. They read only the bucket's CORS rules and disclose only whether the bucket has rules and whether a rule allows the request.
 
 ## Rate limiting
 

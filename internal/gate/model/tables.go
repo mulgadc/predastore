@@ -14,6 +14,10 @@ const (
 	// from the bucket record for the same reason the tags are: a config-declared
 	// bucket has no record to put it in.
 	TableBucketVersioning = "bucketversioning" // Bucket versioning state (bucket -> Enabled|Suspended)
+	// TableBucketCORS holds each bucket's CORS rules with the creation time of
+	// the bucket they were written for, so a later bucket of the same name
+	// never applies them.
+	TableBucketCORS = "bucketcors" // Bucket CORS rules (bucket -> creation time and rules)
 	// TableObjectVersions indexes the versions of every key. Its rows sort
 	// newest-first within a key, so one prefix scan answers both "what is the
 	// current version of this key" and ListObjectVersions over a whole bucket.

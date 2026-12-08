@@ -1,0 +1,1030 @@
+{
+ "captured": "2026-12-08",
+ "endpoint": "path-style, s3.ap-southeast-2.amazonaws.com",
+ "note": "Scrubbed: bucket names, request IDs, host IDs, key IDs, signatures. One 403 right after PutBucketCors ('preflight, rule 1 match no headers') is propagation delay: the next preflight matched.",
+ "region": "ap-southeast-2",
+ "results": [
+  {
+   "case": "setup create bucket",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET",
+   "request_headers": {},
+   "status": 200,
+   "response_headers": {},
+   "body": ""
+  },
+  {
+   "case": "setup put object",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Content-Type": "text/plain"
+   },
+   "status": 200,
+   "response_headers": {},
+   "body": ""
+  },
+  {
+   "case": "get cors, none",
+   "note": "",
+   "mode": "signed",
+   "method": "GET",
+   "path": "/BUCKET?cors",
+   "request_headers": {},
+   "status": 404,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchCORSConfiguration</Code><Message>The CORS configuration does not exist</Message><BucketName>BUCKET</BucketName><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "delete cors, none",
+   "note": "",
+   "mode": "signed",
+   "method": "DELETE",
+   "path": "/BUCKET?cors",
+   "request_headers": {},
+   "status": 204,
+   "response_headers": {},
+   "body": ""
+  },
+  {
+   "case": "preflight, no config",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com",
+    "Access-Control-Request-Method": "GET"
+   },
+   "status": 403,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessForbidden</Code><Message>CORSResponse: CORS is not enabled for this bucket.</Message><Method>GET</Method><ResourceType>BUCKET</ResourceType><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "preflight, missing bucket",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/MISSING-BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com",
+    "Access-Control-Request-Method": "GET"
+   },
+   "status": 403,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessForbidden</Code><Message>CORSResponse: Bucket not found</Message><Method>GET</Method><ResourceType>BUCKET</ResourceType><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "actual get, no config, origin",
+   "note": "",
+   "mode": "signed",
+   "method": "GET",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com"
+   },
+   "status": 200,
+   "response_headers": {
+    "content-type": "text/plain"
+   },
+   "body": ""
+  },
+  {
+   "case": "put cors, lowercase method",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET?cors",
+   "request_headers": {
+    "Content-Type": "application/xml",
+    "Content-MD5": "oUvCaf6JcTHO+3bjoTNyZw=="
+   },
+   "status": 400,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>Found unsupported HTTP method in CORS config. Unsupported method is get</Message><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "put cors, PATCH method",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET?cors",
+   "request_headers": {
+    "Content-Type": "application/xml",
+    "Content-MD5": "60ak3sz5W1dDlbnukD5EiA=="
+   },
+   "status": 400,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>Found unsupported HTTP method in CORS config. Unsupported method is PATCH</Message><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "put cors, two wildcards in origin",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET?cors",
+   "request_headers": {
+    "Content-Type": "application/xml",
+    "Content-MD5": "q8IjkaqsRcwyIeBnR+5gTA=="
+   },
+   "status": 400,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>AllowedOrigin \"https://*.x.*\" can not have more than one wildcard.</Message><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "put cors, two wildcards in header",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET?cors",
+   "request_headers": {
+    "Content-Type": "application/xml",
+    "Content-MD5": "NCwsedixjO/eFPB+UscJ8Q=="
+   },
+   "status": 400,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>AllowedHeader \"x-*-*\" can not have more than one wildcard.</Message><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "put cors, no rules",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET?cors",
+   "request_headers": {
+    "Content-Type": "application/xml",
+    "Content-MD5": "5/Gz9BDi/W4KCJf96c1cjw=="
+   },
+   "status": 400,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MalformedXML</Code><Message>The XML you provided was not well-formed or did not validate against our published schema</Message><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "put cors, no method",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET?cors",
+   "request_headers": {
+    "Content-Type": "application/xml",
+    "Content-MD5": "YwgGDGnlzS53MEJxtnqJkQ=="
+   },
+   "status": 400,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MalformedXML</Code><Message>The XML you provided was not well-formed or did not validate against our published schema</Message><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "put cors, no origin",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET?cors",
+   "request_headers": {
+    "Content-Type": "application/xml",
+    "Content-MD5": "2vSzh+UgXN9HmqukCBM0ew=="
+   },
+   "status": 400,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MalformedXML</Code><Message>The XML you provided was not well-formed or did not validate against our published schema</Message><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "put cors, 101 rules",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET?cors",
+   "request_headers": {
+    "Content-Type": "application/xml",
+    "Content-MD5": "5BE0ecEQcs0b0ByuFc4p3w=="
+   },
+   "status": 400,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>The number of CORS rules should not exceed allowed limit of 100 rules.</Message><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "put cors, ID 256 chars",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET?cors",
+   "request_headers": {
+    "Content-Type": "application/xml",
+    "Content-MD5": "nfljnO/I9oi4buJmEm5Rsw=="
+   },
+   "status": 400,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>CORS rule ID exceeds the maximum length of 255 characters.</Message><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "put cors, negative max age",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET?cors",
+   "request_headers": {
+    "Content-Type": "application/xml",
+    "Content-MD5": "xQIxUw8qagZ09yBL+V/D6g=="
+   },
+   "status": 200,
+   "response_headers": {},
+   "body": ""
+  },
+  {
+   "case": "put cors, not xml",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET?cors",
+   "request_headers": {
+    "Content-Type": "application/xml",
+    "Content-MD5": "THV08NZiSlvx6ru/kQXNJQ=="
+   },
+   "status": 400,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MalformedXML</Code><Message>The XML you provided was not well-formed or did not validate against our published schema</Message><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "put cors, no content-md5",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET?cors",
+   "request_headers": {
+    "Content-Type": "application/xml"
+   },
+   "status": 400,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>Missing required header for this request: Content-MD5 OR x-amz-checksum-*</Message><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "put cors, over 64 KB",
+   "note": "70887 bytes",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET?cors",
+   "request_headers": {
+    "Content-Type": "application/xml",
+    "Content-MD5": "uc1KnUQ9XwEuZzPfv4JUkQ=="
+   },
+   "status": 400,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MaxMessageLengthExceeded</Code><Message>Your request was too big.</Message><MaxMessageLengthBytes>65536</MaxMessageLengthBytes><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "put cors, valid",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET?cors",
+   "request_headers": {
+    "Content-Type": "application/xml",
+    "Content-MD5": "KlCVf4hFkipuXGn1E75sEA=="
+   },
+   "status": 200,
+   "response_headers": {},
+   "body": ""
+  },
+  {
+   "case": "get cors, valid",
+   "note": "",
+   "mode": "signed",
+   "method": "GET",
+   "path": "/BUCKET?cors",
+   "request_headers": {},
+   "status": 200,
+   "response_headers": {},
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CORSConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><CORSRule><ID>r1</ID><AllowedOrigin>https://a.example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><MaxAgeSeconds>300</MaxAgeSeconds><ExposeHeader>ETag</ExposeHeader><ExposeHeader>x-amz-request-id</ExposeHeader><AllowedHeader>*</AllowedHeader></CORSRule><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule><CORSRule><AllowedOrigin>https://*.wild.example</AllowedOrigin><AllowedMethod>DELETE</AllowedMethod><AllowedHeader>x-amz-*</AllowedHeader></CORSRule></CORSConfiguration>"
+  },
+  {
+   "case": "preflight, rule 1 match",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com",
+    "Access-Control-Request-Method": "PUT",
+    "Access-Control-Request-Headers": "Content-Type, X-Amz-Date,authorization"
+   },
+   "status": 200,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT, HEAD",
+    "access-control-allow-headers": "content-type, x-amz-date, authorization",
+    "access-control-expose-headers": "ETag, x-amz-request-id",
+    "access-control-max-age": "300",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method"
+   },
+   "body": ""
+  },
+  {
+   "case": "preflight, rule 1 match no headers",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com",
+    "Access-Control-Request-Method": "GET"
+   },
+   "status": 403,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessForbidden</Code><Message>CORSResponse: CORS is not enabled for this bucket.</Message><Method>GET</Method><ResourceType>BUCKET</ResourceType><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "preflight, star rule",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://other.example.net",
+    "Access-Control-Request-Method": "GET"
+   },
+   "status": 200,
+   "response_headers": {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method"
+   },
+   "body": ""
+  },
+  {
+   "case": "preflight, no match method",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://other.example.net",
+    "Access-Control-Request-Method": "PUT"
+   },
+   "status": 403,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessForbidden</Code><Message>CORSResponse: This CORS request is not allowed. This is usually because the evalution of Origin, request method / Access-Control-Request-Method or Access-Control-Request-Headers are not whitelisted by the resource's CORS spec.</Message><Method>PUT</Method><ResourceType>OBJECT</ResourceType><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "preflight, unsupported method PATCH",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com",
+    "Access-Control-Request-Method": "PATCH"
+   },
+   "status": 403,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessForbidden</Code><Message>CORSResponse: This CORS request is not allowed. This is usually because the evalution of Origin, request method / Access-Control-Request-Method or Access-Control-Request-Headers are not whitelisted by the resource's CORS spec.</Message><Method>PATCH</Method><ResourceType>OBJECT</ResourceType><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "preflight, lowercase request method",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com",
+    "Access-Control-Request-Method": "put"
+   },
+   "status": 400,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>BadRequest</Code><Message>Invalid Access-Control-Request-Method: put</Message><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "preflight, wildcard origin, allowed header",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://foo.wild.example",
+    "Access-Control-Request-Method": "DELETE",
+    "Access-Control-Request-Headers": "x-amz-foo"
+   },
+   "status": 200,
+   "response_headers": {
+    "access-control-allow-origin": "https://foo.wild.example",
+    "access-control-allow-methods": "DELETE",
+    "access-control-allow-headers": "x-amz-foo",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method"
+   },
+   "body": ""
+  },
+  {
+   "case": "preflight, wildcard origin, disallowed header",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://foo.wild.example",
+    "Access-Control-Request-Method": "DELETE",
+    "Access-Control-Request-Headers": "content-type"
+   },
+   "status": 403,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessForbidden</Code><Message>CORSResponse: This CORS request is not allowed. This is usually because the evalution of Origin, request method / Access-Control-Request-Method or Access-Control-Request-Headers are not whitelisted by the resource's CORS spec.</Message><Method>DELETE</Method><ResourceType>OBJECT</ResourceType><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "preflight, origin uppercase",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "HTTPS://A.EXAMPLE.COM",
+    "Access-Control-Request-Method": "PUT"
+   },
+   "status": 403,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessForbidden</Code><Message>CORSResponse: This CORS request is not allowed. This is usually because the evalution of Origin, request method / Access-Control-Request-Method or Access-Control-Request-Headers are not whitelisted by the resource's CORS spec.</Message><Method>PUT</Method><ResourceType>OBJECT</ResourceType><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "preflight, no origin",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Access-Control-Request-Method": "GET"
+   },
+   "status": 400,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>BadRequest</Code><Message>Insufficient information. Origin request header needed.</Message><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "preflight, no request method",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com"
+   },
+   "status": 403,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessForbidden</Code><Message>CORSResponse: This CORS request is not allowed. This is usually because the evalution of Origin, request method / Access-Control-Request-Method or Access-Control-Request-Headers are not whitelisted by the resource's CORS spec.</Message><Method>OPTIONS</Method><ResourceType>OBJECT</ResourceType><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "preflight, bucket root",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/BUCKET",
+   "request_headers": {
+    "Origin": "https://a.example.com",
+    "Access-Control-Request-Method": "GET"
+   },
+   "status": 200,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT, HEAD",
+    "access-control-expose-headers": "ETag, x-amz-request-id",
+    "access-control-max-age": "300",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method"
+   },
+   "body": ""
+  },
+  {
+   "case": "preflight, absent key",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/BUCKET/nope.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com",
+    "Access-Control-Request-Method": "GET"
+   },
+   "status": 200,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT, HEAD",
+    "access-control-expose-headers": "ETag, x-amz-request-id",
+    "access-control-max-age": "300",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method"
+   },
+   "body": ""
+  },
+  {
+   "case": "preflight, missing bucket (config exists elsewhere)",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/MISSING-BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com",
+    "Access-Control-Request-Method": "GET"
+   },
+   "status": 403,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessForbidden</Code><Message>CORSResponse: Bucket not found</Message><Method>GET</Method><ResourceType>BUCKET</ResourceType><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "preflight, signed",
+   "note": "",
+   "mode": "signed",
+   "method": "OPTIONS",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com",
+    "Access-Control-Request-Method": "GET"
+   },
+   "status": 200,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT, HEAD",
+    "access-control-expose-headers": "ETag, x-amz-request-id",
+    "access-control-max-age": "300",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method"
+   },
+   "body": ""
+  },
+  {
+   "case": "actual get signed, origin rule 1",
+   "note": "",
+   "mode": "signed",
+   "method": "GET",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com"
+   },
+   "status": 200,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT, HEAD",
+    "access-control-expose-headers": "ETag, x-amz-request-id",
+    "access-control-max-age": "300",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+    "content-type": "text/plain"
+   },
+   "body": ""
+  },
+  {
+   "case": "actual get signed, origin star rule",
+   "note": "",
+   "mode": "signed",
+   "method": "GET",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://other.example.net"
+   },
+   "status": 200,
+   "response_headers": {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+    "content-type": "text/plain"
+   },
+   "body": ""
+  },
+  {
+   "case": "actual get signed, no origin",
+   "note": "",
+   "mode": "signed",
+   "method": "GET",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {},
+   "status": 200,
+   "response_headers": {
+    "content-type": "text/plain"
+   },
+   "body": ""
+  },
+  {
+   "case": "actual head signed, origin rule 1",
+   "note": "",
+   "mode": "signed",
+   "method": "HEAD",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com"
+   },
+   "status": 200,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT, HEAD",
+    "access-control-expose-headers": "ETag, x-amz-request-id",
+    "access-control-max-age": "300",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+    "content-type": "text/plain"
+   },
+   "body": ""
+  },
+  {
+   "case": "actual put signed, origin no rule",
+   "note": "",
+   "mode": "signed",
+   "method": "PUT",
+   "path": "/BUCKET/w.txt",
+   "request_headers": {
+    "Origin": "https://other.example.net"
+   },
+   "status": 200,
+   "response_headers": {},
+   "body": ""
+  },
+  {
+   "case": "actual put presigned, origin rule 1",
+   "note": "",
+   "mode": "presigned",
+   "method": "PUT",
+   "path": "/BUCKET/p.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com"
+   },
+   "status": 200,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT, HEAD",
+    "access-control-expose-headers": "ETag, x-amz-request-id",
+    "access-control-max-age": "300",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method"
+   },
+   "body": ""
+  },
+  {
+   "case": "actual get presigned, origin rule 1",
+   "note": "",
+   "mode": "presigned",
+   "method": "GET",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com"
+   },
+   "status": 200,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT, HEAD",
+    "access-control-expose-headers": "ETag, x-amz-request-id",
+    "access-control-max-age": "300",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+    "content-type": "text/plain"
+   },
+   "body": ""
+  },
+  {
+   "case": "actual get absent key signed, origin rule 1",
+   "note": "",
+   "mode": "signed",
+   "method": "GET",
+   "path": "/BUCKET/nope.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com"
+   },
+   "status": 404,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT, HEAD",
+    "access-control-expose-headers": "ETag, x-amz-request-id",
+    "access-control-max-age": "300",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>nope.txt</Key><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "actual get unsigned private, origin rule 1",
+   "note": "",
+   "mode": "unsigned",
+   "method": "GET",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com"
+   },
+   "status": 403,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT, HEAD",
+    "access-control-expose-headers": "ETag, x-amz-request-id",
+    "access-control-max-age": "300",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessDenied</Code><Message>Access Denied</Message><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "actual get bad presign, origin rule 1",
+   "note": "",
+   "mode": "presigned-bad",
+   "method": "GET",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com"
+   },
+   "status": 403,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT, HEAD",
+    "access-control-expose-headers": "ETag, x-amz-request-id",
+    "access-control-max-age": "300",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match the signature you provided. Check your key and signing method.</Message><AWSAccessKeyId>X</AWSAccessKeyId><StringToSign>X</StringToSign><SignatureProvided>X</SignatureProvided><StringToSignBytes>X</StringToSignBytes><CanonicalRequest>X</CanonicalRequest><CanonicalRequestBytes>X</CanonicalRequestBytes><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "actual get signed, origin wildcard rule (DELETE only)",
+   "note": "",
+   "mode": "signed",
+   "method": "GET",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://foo.wild.example"
+   },
+   "status": 200,
+   "response_headers": {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+    "content-type": "text/plain"
+   },
+   "body": ""
+  },
+  {
+   "case": "actual delete signed, origin wildcard rule",
+   "note": "",
+   "mode": "signed",
+   "method": "DELETE",
+   "path": "/BUCKET/w.txt",
+   "request_headers": {
+    "Origin": "https://foo.wild.example"
+   },
+   "status": 204,
+   "response_headers": {
+    "access-control-allow-origin": "https://foo.wild.example",
+    "access-control-allow-methods": "DELETE",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method"
+   },
+   "body": ""
+  },
+  {
+   "case": "actual list signed, origin rule 1",
+   "note": "",
+   "mode": "signed",
+   "method": "GET",
+   "path": "/BUCKET?list-type=2",
+   "request_headers": {
+    "Origin": "https://a.example.com"
+   },
+   "status": 200,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT, HEAD",
+    "access-control-expose-headers": "ETag, x-amz-request-id",
+    "access-control-max-age": "300",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+    "content-type": "application/xml"
+   },
+   "body": ""
+  },
+  {
+   "case": "actual get cors signed, origin rule 1",
+   "note": "",
+   "mode": "signed",
+   "method": "GET",
+   "path": "/BUCKET?cors",
+   "request_headers": {
+    "Origin": "https://a.example.com"
+   },
+   "status": 200,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT, HEAD",
+    "access-control-expose-headers": "ETag, x-amz-request-id",
+    "access-control-max-age": "300",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CORSConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><CORSRule><ID>r1</ID><AllowedOrigin>https://a.example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><MaxAgeSeconds>300</MaxAgeSeconds><ExposeHeader>ETag</ExposeHeader><ExposeHeader>x-amz-request-id</ExposeHeader><AllowedHeader>*</AllowedHeader></CORSRule><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule><CORSRule><AllowedOrigin>https://*.wild.example</AllowedOrigin><AllowedMethod>DELETE</AllowedMethod><AllowedHeader>x-amz-*</AllowedHeader></CORSRule></CORSConfiguration>"
+  },
+  {
+   "case": "delete cors",
+   "note": "",
+   "mode": "signed",
+   "method": "DELETE",
+   "path": "/BUCKET?cors",
+   "request_headers": {},
+   "status": 204,
+   "response_headers": {},
+   "body": ""
+  },
+  {
+   "case": "get cors after delete",
+   "note": "",
+   "mode": "signed",
+   "method": "GET",
+   "path": "/BUCKET?cors",
+   "request_headers": {},
+   "status": 404,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchCORSConfiguration</Code><Message>The CORS configuration does not exist</Message><BucketName>BUCKET</BucketName><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "preflight after delete",
+   "note": "",
+   "mode": "unsigned",
+   "method": "OPTIONS",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {
+    "Origin": "https://a.example.com",
+    "Access-Control-Request-Method": "GET"
+   },
+   "status": 403,
+   "response_headers": {
+    "content-type": "application/xml"
+   },
+   "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessForbidden</Code><Message>CORSResponse: CORS is not enabled for this bucket.</Message><Method>GET</Method><ResourceType>BUCKET</ResourceType><RequestId>X</RequestId><HostId>X</HostId></Error>"
+  },
+  {
+   "case": "cleanup delete obj.txt",
+   "note": "",
+   "mode": "signed",
+   "method": "DELETE",
+   "path": "/BUCKET/obj.txt",
+   "request_headers": {},
+   "status": 204,
+   "response_headers": {},
+   "body": ""
+  },
+  {
+   "case": "cleanup delete w.txt",
+   "note": "",
+   "mode": "signed",
+   "method": "DELETE",
+   "path": "/BUCKET/w.txt",
+   "request_headers": {},
+   "status": 204,
+   "response_headers": {},
+   "body": ""
+  },
+  {
+   "case": "cleanup delete p.txt",
+   "note": "",
+   "mode": "signed",
+   "method": "DELETE",
+   "path": "/BUCKET/p.txt",
+   "request_headers": {},
+   "status": 204,
+   "response_headers": {},
+   "body": ""
+  },
+  {
+   "case": "cleanup delete bucket",
+   "note": "",
+   "mode": "signed",
+   "method": "DELETE",
+   "path": "/BUCKET",
+   "request_headers": {},
+   "status": 204,
+   "response_headers": {},
+   "body": ""
+  },
+  {
+   "case": "presigned GET, valid signature, expired",
+   "note": "second run, same day: auth failures",
+   "status": 403,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+    "content-type": "application/xml"
+   },
+   "body": "<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>"
+  },
+  {
+   "case": "presigned PUT, valid signature, expired",
+   "note": "second run, same day: auth failures",
+   "status": 403,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+    "content-type": "application/xml"
+   },
+   "body": "<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>"
+  },
+  {
+   "case": "presigned GET, unknown access key",
+   "note": "second run, same day: auth failures",
+   "status": 403,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+    "content-type": "application/xml"
+   },
+   "body": "<Error><Code>InvalidAccessKeyId</Code><Message>The AWS Access Key Id you provided does not exist in our records.</Message></Error>"
+  },
+  {
+   "case": "header-signed GET, valid signature, 30 min skew",
+   "note": "second run, same day: auth failures",
+   "status": 403,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+    "content-type": "application/xml"
+   },
+   "body": "<Error><Code>RequestTimeTooSkewed</Code><Message>The difference between the request time and the current time is too large.</Message></Error>"
+  },
+  {
+   "case": "header-signed GET, unknown access key",
+   "note": "second run, same day: auth failures",
+   "status": 403,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+    "content-type": "application/xml"
+   },
+   "body": "<Error><Code>InvalidAccessKeyId</Code><Message>The AWS Access Key Id you provided does not exist in our records.</Message></Error>"
+  },
+  {
+   "case": "control: header-signed GET, valid",
+   "note": "second run, same day: auth failures",
+   "status": 200,
+   "response_headers": {
+    "access-control-allow-origin": "https://a.example.com",
+    "access-control-allow-methods": "GET, PUT",
+    "access-control-allow-credentials": "true",
+    "vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+    "content-type": "binary/octet-stream"
+   },
+   "body": ""
+  }
+ ]
+}

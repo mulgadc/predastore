@@ -41,7 +41,6 @@ func TestBucketControlReadAnswersTheUnsetCode(t *testing.T) {
 		{"lifecycle", "/local?lifecycle", "NoSuchLifecycleConfiguration"},
 		{"policy", "/local?policy", "NoSuchBucketPolicy"},
 		{"ownershipControls", "/local?ownershipControls", "OwnershipControlsNotFoundError"},
-		{"cors", "/local?cors", "NoSuchCORSConfiguration"},
 		{"publicAccessBlock", "/local?publicAccessBlock", "NoSuchPublicAccessBlockConfiguration"},
 		{"object-lock", "/local?object-lock", "ObjectLockConfigurationNotFoundError"},
 	} {

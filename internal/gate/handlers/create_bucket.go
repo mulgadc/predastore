@@ -32,7 +32,6 @@ var unsupportedBucketWrites = []struct {
 	{"lifecycle", "Lifecycle configuration is not implemented"},
 	{"publicAccessBlock", "Public access block configuration is not implemented"},
 	{"ownershipControls", "Bucket ownership controls are not implemented"},
-	{"cors", "CORS configuration is not implemented"},
 	{"object-lock", "Object Lock configuration is not implemented"},
 	{"notification", "Bucket notification configuration is not implemented"},
 	{"logging", "Bucket logging is not implemented"},

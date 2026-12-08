@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,16 +26,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// freePort takes a port from the kernel and hands it back. A test host binds
-// two real sockets — the S3 gate and the admin listener — and everything else
-// it runs talks over the in-process pipe.
+// handedOut holds every port freePort has returned in this process.
+var handedOut sync.Map
+
+// freePort takes a port from the kernel and hands it back. The kernel can
+// return a port it just gave back, so a port already handed out is never
+// returned twice: two nodes of one test host would otherwise share it.
 func freePort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	port := ln.Addr().(*net.TCPAddr).Port
-	require.NoError(t, ln.Close())
-	return port
+	for {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		port := ln.Addr().(*net.TCPAddr).Port
+		require.NoError(t, ln.Close())
+		if _, taken := handedOut.LoadOrStore(port, struct{}{}); !taken {
+			return port
+		}
+	}
 }
 
 func newMasterKey(t *testing.T) *masterkey.Key {

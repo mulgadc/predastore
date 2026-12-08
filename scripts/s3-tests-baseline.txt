@@ -718,8 +718,8 @@ SKIP|s3tests/functional/test_s3.py::test_object_raw_get_bucket_acl
 FAIL|s3tests/functional/test_s3.py::test_object_raw_get_bucket_gone
 PASS|s3tests/functional/test_s3.py::test_object_raw_get_object_acl
 FAIL|s3tests/functional/test_s3.py::test_object_raw_get_object_gone
-FAIL|s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_not_expired
-FAIL|s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_not_expired_tenant
+PASS|s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_not_expired
+PASS|s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_not_expired_tenant
 FAIL|s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_out_max_range
 FAIL|s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_out_positive_range
 FAIL|s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_out_range_zero
@@ -830,7 +830,7 @@ SKIP|s3tests/functional/test_s3.py::test_restore_object_permanent
 SKIP|s3tests/functional/test_s3.py::test_restore_object_temporary
 SKIP|s3tests/functional/test_s3.py::test_rm_bucket_logging
 PASS|s3tests/functional/test_s3.py::test_set_bucket_tagging
-SKIP|s3tests/functional/test_s3.py::test_set_cors
+PASS|s3tests/functional/test_s3.py::test_set_cors
 SKIP|s3tests/functional/test_s3.py::test_set_get_del_bucket_policy
 FAIL|s3tests/functional/test_s3.py::test_set_multipart_tagging
 SKIP|s3tests/functional/test_s3.py::test_sse_kms_default_post_object_authenticated_request

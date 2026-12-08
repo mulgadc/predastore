@@ -222,21 +222,21 @@ s3tests/functional/test_s3.py::test_access_bucket_publicreadwrite_object_private
 s3tests/functional/test_s3.py::test_access_bucket_publicreadwrite_object_publicread  # cross-account bucket ACL access not implemented
 s3tests/functional/test_s3.py::test_access_bucket_publicreadwrite_object_publicreadwrite  # cross-account bucket ACL access not implemented
 
-# --- CORS (not implemented; no bead) ---
-s3tests/functional/test_s3.py::test_set_cors  # CORS not implemented
-s3tests/functional/test_s3.py::test_cors_origin_response  # CORS not implemented
-s3tests/functional/test_s3.py::test_cors_origin_wildcard  # CORS not implemented
-s3tests/functional/test_s3.py::test_cors_header_option  # CORS not implemented
-s3tests/functional/test_s3.py::test_cors_presigned_get_object  # CORS not implemented
-s3tests/functional/test_s3.py::test_cors_presigned_get_object_tenant  # CORS not implemented
-s3tests/functional/test_s3.py::test_cors_presigned_get_object_v2  # CORS not implemented
-s3tests/functional/test_s3.py::test_cors_presigned_get_object_tenant_v2  # CORS not implemented
-s3tests/functional/test_s3.py::test_cors_presigned_put_object  # CORS not implemented
-s3tests/functional/test_s3.py::test_cors_presigned_put_object_with_acl  # CORS not implemented
-s3tests/functional/test_s3.py::test_cors_presigned_put_object_v2  # CORS not implemented
-s3tests/functional/test_s3.py::test_cors_presigned_put_object_tenant_v2  # CORS not implemented
-s3tests/functional/test_s3.py::test_cors_presigned_put_object_tenant  # CORS not implemented
-s3tests/functional/test_s3.py::test_cors_presigned_put_object_tenant_with_acl  # CORS not implemented
+# --- CORS: served; these cases need features predastore does not serve.
+# The CORS evidence is the AWS capture replayed in the gate tests. ---
+s3tests/functional/test_s3.py::test_cors_origin_response  # needs a public-read ACL, which predastore does not serve; also expects RGW answers that differ from AWS (400 with no Access-Control-Request-Method, no CORS headers on a 403)
+s3tests/functional/test_s3.py::test_cors_origin_wildcard  # needs a public-read ACL, which predastore does not serve
+s3tests/functional/test_s3.py::test_cors_header_option  # needs a public-read ACL, which predastore does not serve
+s3tests/functional/test_s3.py::test_cors_presigned_get_object  # needs a public-read ACL, which predastore does not serve
+s3tests/functional/test_s3.py::test_cors_presigned_get_object_tenant  # needs RGW tenants
+s3tests/functional/test_s3.py::test_cors_presigned_get_object_v2  # needs SigV2
+s3tests/functional/test_s3.py::test_cors_presigned_get_object_tenant_v2  # needs RGW tenants and SigV2
+s3tests/functional/test_s3.py::test_cors_presigned_put_object  # needs a public-read ACL, which predastore does not serve
+s3tests/functional/test_s3.py::test_cors_presigned_put_object_with_acl  # needs a public-read ACL, which predastore does not serve
+s3tests/functional/test_s3.py::test_cors_presigned_put_object_v2  # needs SigV2
+s3tests/functional/test_s3.py::test_cors_presigned_put_object_tenant_v2  # needs RGW tenants and SigV2
+s3tests/functional/test_s3.py::test_cors_presigned_put_object_tenant  # needs RGW tenants
+s3tests/functional/test_s3.py::test_cors_presigned_put_object_tenant_with_acl  # needs RGW tenants
 
 # --- Public access block (not implemented; no bead) ---
 # test_get_undefined_public_block is left out of this list on purpose: its

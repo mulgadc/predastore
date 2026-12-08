@@ -505,7 +505,7 @@ func pinBucket(ctx context.Context, mc MetaClient, cache *BucketCache, bucket st
 	}
 	if !declared {
 		var rec model.BucketMetadata
-		if err := gob.NewDecoder(bytes.NewReader(row)).Decode(&rec); err != nil {
+		if err := gob.NewDecoder(bytes.NewReader(row)).Decode(&rec); err != nil { //nolint:gosec // G709: the input is state this gate wrote, not client data.
 			return meta.TxnCheck{}, model.NewS3Error(model.ErrInternalError, "failed to decode bucket metadata: "+err.Error(), 500)
 		}
 		if rec.AccountID != authorized.AccountID || rec.OwnerID != authorized.OwnerID ||

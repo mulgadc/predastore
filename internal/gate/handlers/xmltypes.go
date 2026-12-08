@@ -194,8 +194,12 @@ type S3Error struct {
 	ClientComputedContentSHA256 string   `xml:"ClientComputedContentSHA256,omitempty"`
 	S3ComputedContentSHA256     string   `xml:"S3ComputedContentSHA256,omitempty"`
 	BucketName                  string   `xml:"BucketName"`
-	RequestId                   string   `xml:"RequestId"`
-	HostId                      string   `xml:"HostId"`
+	// The details S3 adds to a CORS refusal and to a body over its limit.
+	Method                string `xml:"Method,omitempty"`
+	ResourceType          string `xml:"ResourceType,omitempty"`
+	MaxMessageLengthBytes int    `xml:"MaxMessageLengthBytes,omitempty"`
+	RequestId             string `xml:"RequestId"`
+	HostId                string `xml:"HostId"`
 }
 
 // DeleteRequest is the body of POST /{bucket}?delete. Quiet asks for the

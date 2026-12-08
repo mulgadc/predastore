@@ -56,7 +56,6 @@ func methodNotAllowed() http.Handler {
 // have. acl is absent for the same reason: every bucket has one, so there is no
 // not-configured code to return.
 var unsetControlCodes = map[string]string{
-	"cors":              "NoSuchCORSConfiguration",
 	"encryption":        "ServerSideEncryptionConfigurationNotFoundError",
 	"lifecycle":         "NoSuchLifecycleConfiguration",
 	"object-lock":       "ObjectLockConfigurationNotFoundError",
@@ -110,7 +109,17 @@ func (s *Server) setupRoutes(ring *placement.Ring) error {
 	s.mountScope(s3api.ScopeService, nil, built)
 	s.mountScope(s3api.ScopeBucket, resolveBucket, built)
 	s.mountScope(s3api.ScopeObject, resolveObject, built)
+	s.mountPreflight()
 	return nil
+}
+
+// mountPreflight answers the CORS preflight a browser sends before a
+// cross-origin request. It carries no credentials, so it has no account to
+// authenticate or throttle, and the S3 model has no operation for it.
+func (s *Server) mountPreflight() {
+	preflight := handlers.PreflightCORS(s.cfg.Meta, s.buckets)
+	s.router.With(resolveBucket, s3SpanMiddleware).Method(http.MethodOptions, "/{bucket}", preflight)
+	s.router.With(resolveObject, s3SpanMiddleware).Method(http.MethodOptions, "/{bucket}/*", preflight)
 }
 
 // s3Handlers constructs each handler over the dependencies it needs, keyed by
@@ -130,6 +139,9 @@ func (s *Server) s3Handlers(ring *placement.Ring) map[string]http.Handler {
 		"PutBucketTagging":        handlers.PutBucketTagging(mc, cache),
 		"GetBucketVersioning":     handlers.GetBucketVersioning(mc, cache),
 		"PutBucketVersioning":     handlers.PutBucketVersioning(mc, cache),
+		"GetBucketCors":           handlers.GetBucketCors(mc, cache),
+		"PutBucketCors":           handlers.PutBucketCors(mc, cache),
+		"DeleteBucketCors":        handlers.DeleteBucketCors(mc, cache),
 		"ListObjectVersions":      handlers.ListObjectVersions(mc, cache),
 		"DeleteBucketTagging":     handlers.DeleteBucketTagging(mc, cache),
 		"ListMultipartUploads":    handlers.ListMultipartUploads(mc, cache),
@@ -203,10 +215,12 @@ func groupRoutes(scope s3api.Scope) [][]s3api.Route {
 }
 
 // useRequestChain installs the middleware every route shares once its resource
-// is resolved: span naming, authentication and authorization, then throttling.
-// Ordering matters — throttling counts against the authenticated account.
+// is resolved: span naming, CORS headers, authentication and authorization,
+// then throttling. Ordering matters: the CORS headers go on every answer,
+// refusals included, and throttling counts against the authenticated account.
 func (s *Server) useRequestChain(r chi.Router) {
 	r.Use(s3SpanMiddleware)
+	r.Use(handlers.CORSResponses(s.cfg.Meta, s.buckets))
 	r.Use(s.sigV4AuthMiddleware)
 	if throttle := s.throttleMiddleware(); throttle != nil {
 		r.Use(throttle)

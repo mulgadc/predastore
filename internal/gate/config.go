@@ -2,12 +2,11 @@ package gate
 
 import (
 	"errors"
-	"net/http"
 )
 
 // validatePublicBucketPermission checks if the request is allowed for a public bucket
 // Returns nil if the request is allowed, otherwise returns an error.
-func (s3 *Config) validatePublicBucketPermission(method, bucket string) error {
+func (s3 *Config) validatePublicBucketPermission(method, action, bucket string) error {
 	if bucket == "" {
 		// Root path (list buckets) - not public
 		return errors.New("listing buckets requires authentication")
@@ -22,14 +21,8 @@ func (s3 *Config) validatePublicBucketPermission(method, bucket string) error {
 		return errors.New("bucket is not public")
 	}
 
-	// For public buckets:
-	// - Allow GET operations (read)
-	// - Allow HEAD operations (metadata)
-	// - Deny PUT, POST, DELETE without auth
-	switch method {
-	case http.MethodGet, http.MethodHead:
-		return nil // Allow public read
-	default:
-		return errors.New("public buckets only allow read operations")
+	if !publicRead(method, action) {
+		return errors.New("public buckets allow only reads, and not the CORS configuration")
 	}
+	return nil
 }

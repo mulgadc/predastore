@@ -57,7 +57,7 @@ func TestBucketAccessAllowed(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := bucketAccessAllowed(tt.method, tt.caller, tt.meta, tt.skipPolicyCheck)
+			got := bucketAccessAllowed(tt.method, "", tt.caller, tt.meta, tt.skipPolicyCheck)
 			assert.Equal(t, tt.want, got)
 		})
 	}
@@ -167,7 +167,7 @@ func (f *fakeMeta) Status(context.Context, config.NodeID) (meta.MetaStatus, erro
 }
 
 // newFakeMeta seeds the bucket table the way CreateBucket would.
-func newFakeMeta(t *testing.T, buckets ...model.BucketMetadata) *fakeMeta {
+func newFakeMeta(t testing.TB, buckets ...model.BucketMetadata) *fakeMeta {
 	t.Helper()
 	f := &fakeMeta{rows: make(map[string][]byte)}
 	for _, b := range buckets {
