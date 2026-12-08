@@ -25,7 +25,7 @@ func (f writeFixture) assertFullWidth(t *testing.T, objectHash [32]byte, place O
 	f.bc.mu.Lock()
 	defer f.bc.mu.Unlock()
 	for i := range f.cfg.TotalShards() {
-		shard, ok := f.bc.shards[shardID{key: objectHash, index: uint32(i)}] //nolint:gosec // G115: small test index.
+		shard, ok := f.bc.shards[shardID{key: objectHash, index: uint32(i)}]
 		require.True(t, ok, "shard %d is not published", i)
 		assert.Equal(t, place.WriteEpoch, shard.epoch, "shard %d", i)
 	}
@@ -82,9 +82,10 @@ func TestAStalledResendAtTheFloorIsBounded(t *testing.T) {
 		written writeResult
 		err     error
 	}
+	body := randomBytes(t, chunkObjectSize)
 	done := make(chan outcome, 1)
 	go func() {
-		_, written, err := f.writeVia(context.Background(), bc, "k", randomBytes(t, chunkObjectSize))
+		_, written, err := f.writeVia(context.Background(), bc, "k", body)
 		done <- outcome{written, err}
 	}()
 
@@ -204,9 +205,10 @@ func TestAStalledCommitOfAResentShardIsBounded(t *testing.T) {
 		written writeResult
 		err     error
 	}
+	body := randomBytes(t, chunkObjectSize)
 	done := make(chan outcome, 1)
 	go func() {
-		_, written, err := f.writeVia(context.Background(), bc, "k", randomBytes(t, chunkObjectSize))
+		_, written, err := f.writeVia(context.Background(), bc, "k", body)
 		done <- outcome{written, err}
 	}()
 
