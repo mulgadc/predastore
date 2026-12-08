@@ -3,9 +3,9 @@ package handlers
 import (
 	"context"
 	"io"
-	"sync"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
