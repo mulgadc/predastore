@@ -93,8 +93,9 @@ func DeleteBucket(mc MetaClient, cache *BucketCache) http.Handler {
 			slog.ErrorContext(ctx, "failed to delete bucket versioning state", "bucket", bucket, "error", err)
 		}
 
-		// The name is free now, so the row may already be a new bucket's.
-		// A row left here is never applied; this only removes it.
+		// The name is free now, so the row may already be a new bucket's. A row
+		// left here never reaches an authorized request, but a preflight, which
+		// reads no bucket record, still answers from it.
 		if err := deleteCORSRowOf(ctx, mc, bucket, authorizedBucketFrom(ctx)); err != nil {
 			slog.ErrorContext(ctx, "failed to delete bucket CORS configuration", "bucket", bucket, "error", err)
 		}

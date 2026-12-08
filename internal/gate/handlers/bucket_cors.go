@@ -64,7 +64,7 @@ func PutBucketCors(mc MetaClient, cache *BucketCache) http.Handler {
 		}
 		rules, invalid := parseCORSConfiguration(body)
 		if invalid != nil {
-			WriteS3Error(w, r, http.StatusBadRequest, invalid.code, invalid.message)
+			HandleError(w, r, invalid)
 			return
 		}
 
@@ -75,7 +75,7 @@ func PutBucketCors(mc MetaClient, cache *BucketCache) http.Handler {
 			return
 		}
 		write := meta.TxnWrite{Key: []byte(TableKey(model.TableBucketCORS, bucket)), Value: row}
-		if err := commitBucketControl(ctx, mc, cache, bucket, authorized, write); err != nil {
+		if err := commitCORSRow(ctx, mc, cache, bucket, authorized, write); err != nil {
 			HandleError(w, r, err)
 			return
 		}
@@ -118,7 +118,7 @@ func DeleteBucketCors(mc MetaClient, cache *BucketCache) http.Handler {
 			return
 		}
 		write := meta.TxnWrite{Key: []byte(TableKey(model.TableBucketCORS, bucket)), Delete: true}
-		if err := commitBucketControl(r.Context(), mc, cache, bucket, authorized, write); err != nil {
+		if err := commitCORSRow(r.Context(), mc, cache, bucket, authorized, write); err != nil {
 			HandleError(w, r, err)
 			return
 		}
@@ -147,10 +147,10 @@ func corsBucket(w http.ResponseWriter, r *http.Request, mc MetaClient, cache *Bu
 	return bucket, authorized, true
 }
 
-// commitBucketControl applies one write only while the bucket record is still
-// the one the request was authorized against. A write delayed past a delete
+// commitCORSRow applies one write to the CORS row only while the bucket record
+// is still the one the request was authorized against. A write delayed past a delete
 // and a re-create of the name cannot replace the new owner's state.
-func commitBucketControl(ctx context.Context, mc MetaClient, cache *BucketCache, bucket string,
+func commitCORSRow(ctx context.Context, mc MetaClient, cache *BucketCache, bucket string,
 	authorized *model.BucketMetadata, write meta.TxnWrite) error {
 	check, err := pinBucket(ctx, mc, cache, bucket, authorized)
 	if err != nil {
@@ -229,21 +229,11 @@ func deleteCORSRowOf(ctx context.Context, mc MetaClient, bucket string, deleted 
 	if deleted == nil {
 		return nil
 	}
+	rec, row, err := readCORSRecord(ctx, mc, bucket)
+	if err != nil || rec == nil || !rec.boundTo(deleted) {
+		return err
+	}
 	key := TableKey(model.TableBucketCORS, bucket)
-	row, err := metaLeaderGet(ctx, mc, model.TableBucketCORS, bucket)
-	if errors.Is(err, meta.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var rec corsRecord
-	if err := json.Unmarshal(row, &rec); err != nil {
-		return err
-	}
-	if !rec.boundTo(deleted) {
-		return nil
-	}
 	outcome, _, err := mc.Txn(ctx, []meta.TxnCheck{{Key: []byte(key), Value: row}},
 		[]meta.TxnWrite{{Key: []byte(key), Delete: true}})
 	if outcome == meta.TxnApplied || outcome == meta.TxnMismatch {

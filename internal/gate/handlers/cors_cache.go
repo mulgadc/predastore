@@ -100,7 +100,7 @@ func (c *corsCache) lookup(ctx context.Context, mc MetaClient, bucket string) (*
 
 // load reads the row from state and caches the answer.
 func (c *corsCache) load(ctx context.Context, mc MetaClient, bucket string) (*corsRecord, error) {
-	rec, err := readCORSRecord(ctx, mc, bucket)
+	rec, _, err := readCORSRecord(ctx, mc, bucket)
 	if err != nil {
 		return nil, err
 	}
@@ -108,19 +108,20 @@ func (c *corsCache) load(ctx context.Context, mc MetaClient, bucket string) (*co
 	return rec, nil
 }
 
-// readCORSRecord reads the leader: another replica can still hold a row that
-// was deleted, and caching it would apply the deleted rules again.
-func readCORSRecord(ctx context.Context, mc MetaClient, bucket string) (*corsRecord, error) {
+// readCORSRecord returns the row and its stored bytes, read from the leader:
+// another replica can still hold a deleted row, and caching it would apply the
+// deleted rules again.
+func readCORSRecord(ctx context.Context, mc MetaClient, bucket string) (*corsRecord, []byte, error) {
 	data, err := metaLeaderGet(ctx, mc, model.TableBucketCORS, bucket)
 	if errors.Is(err, meta.ErrNotFound) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var rec corsRecord
 	if err := json.Unmarshal(data, &rec); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &rec, nil
+	return &rec, data, nil
 }

@@ -23,7 +23,6 @@ import (
 
 const (
 	keyCORSReadOnly = "AKIACORSREAD"
-	keyTagNotCORS   = "AKIATAGNOTCORS"
 	keyDenyCORS     = "AKIADENYCORS"
 )
 
@@ -52,8 +51,6 @@ func corsServer(t *testing.T, mc MetaClient) *Server {
 			keyOwner:        {SecretAccessKey: secret, AccountID: acctOwner, PolicyDocuments: []iampolicy.PolicyDocument{allowAllPolicy}},
 			keyOther:        {SecretAccessKey: secret, AccountID: acctOther, PolicyDocuments: []iampolicy.PolicyDocument{allowAllPolicy}},
 			keyCORSReadOnly: {SecretAccessKey: secret, AccountID: acctOwner, PolicyDocuments: policyOf(stmt("Allow", "s3:GetBucketCORS"))},
-			keyTagNotCORS: {SecretAccessKey: secret, AccountID: acctOwner, PolicyDocuments: policyOf(
-				stmt("Allow", "s3:*"), stmt("Deny", "s3:PutBucketCORS"))},
 			keyDenyCORS: {SecretAccessKey: secret, AccountID: acctOwner, PolicyDocuments: policyOf(
 				stmt("Allow", "s3:*"), stmt("Deny", "s3:PutBucketCORS"))},
 		}},
@@ -163,6 +160,11 @@ func TestPutBucketCORSDigests(t *testing.T) {
 		{"SHA512", map[string]string{"X-Amz-Checksum-Sha512": "AAAA"}, http.StatusBadRequest, "InvalidRequest", ""},
 		{"SHA512 with a right Content-MD5", map[string]string{"X-Amz-Checksum-Sha512": "AAAA",
 			"Content-MD5": contentMD5(body)}, http.StatusBadRequest, "InvalidRequest", ""},
+		{"CRC32 declared but not sent", map[string]string{"X-Amz-Sdk-Checksum-Algorithm": "CRC32",
+			"Content-MD5": contentMD5(body)}, http.StatusBadRequest, "InvalidRequest",
+			"x-amz-sdk-checksum-algorithm specified, but no corresponding x-amz-checksum-* or x-amz-trailer headers were found."},
+		{"CRC32 declared and sent", map[string]string{"X-Amz-Sdk-Checksum-Algorithm": "CRC32",
+			"X-Amz-Checksum-Crc32": crc32Of(body)}, http.StatusOK, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := corsServer(t, nil)
@@ -225,11 +227,11 @@ func TestBucketCORSMixedQueryAuthorizesAsTheRoutedOperation(t *testing.T) {
 	server := corsServer(t, nil)
 	require.Equal(t, http.StatusOK, putCORS(t, server, "owner-bucket", keyOwner).Code)
 
-	rr := send(t, server, http.MethodDelete, "/owner-bucket?tagging&cors", keyTagNotCORS, nil, nil)
+	rr := send(t, server, http.MethodDelete, "/owner-bucket?tagging&cors", keyDenyCORS, nil, nil)
 	assert.Equal(t, http.StatusNoContent, rr.Code, "routed and authorized as DeleteBucketTagging: %s", rr.Body.String())
 
 	tags := []byte(`<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>`)
-	rr = send(t, server, http.MethodPut, "/owner-bucket?tagging&cors", keyTagNotCORS, tags, md5Header(tags))
+	rr = send(t, server, http.MethodPut, "/owner-bucket?tagging&cors", keyDenyCORS, tags, md5Header(tags))
 	assert.Equal(t, http.StatusNoContent, rr.Code, "routed and authorized as PutBucketTagging: %s", rr.Body.String())
 
 	rr = send(t, server, http.MethodGet, "/owner-bucket?cors", keyOwner, nil, nil)
@@ -357,6 +359,10 @@ func TestBucketCORSRowOfAnEarlierBucketIsNotInherited(t *testing.T) {
 	rr := send(t, other, http.MethodGet, "/reused?cors", keyOther, nil, nil)
 	assert.Equal(t, http.StatusNotFound, rr.Code, "body: %s", rr.Body.String())
 	assert.Contains(t, rr.Body.String(), "NoSuchCORSConfiguration")
+
+	rr = send(t, other, http.MethodGet, "/reused?list-type=2", keyOther, nil, map[string]string{"Origin": "https://a.example.com"})
+	require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
+	assert.Empty(t, responseCORSHeaders(rr))
 }
 
 func TestDeleteBucketRemovesTheCORSRow(t *testing.T) {
@@ -404,6 +410,47 @@ func TestDeleteBucketCleanupKeepsTheNextOwnersCORSRules(t *testing.T) {
 		require.Equal(t, http.StatusOK, putCORS(t, other, "reused", keyOther).Code)
 	}
 	require.Equal(t, http.StatusNoContent, send(t, server, http.MethodDelete, "/reused", keyOwner, nil, nil).Code)
+
+	rr := send(t, other, http.MethodGet, "/reused?cors", keyOther, nil, nil)
+	require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
+	assert.Equal(t, corsDocAsReturned, strings.TrimSpace(rr.Body.String()))
+}
+
+// lateOwnerMeta runs onRead once, right after the CORS row named by key is
+// read from the leader: a new owner who writes between the old owner's
+// cleanup reading the row and deleting it.
+type lateOwnerMeta struct {
+	*fakeMeta
+
+	key    string
+	onRead func()
+}
+
+func (m *lateOwnerMeta) LeaderGet(ctx context.Context, key string) ([]byte, error) {
+	row, err := m.fakeMeta.LeaderGet(ctx, key)
+	if key == m.key && m.onRead != nil {
+		hook := m.onRead
+		m.onRead = nil
+		hook()
+	}
+	return row, err
+}
+
+// The cleanup deletes only the row it read, so rules written after that read
+// are kept even though the row it read belonged to the deleted bucket.
+func TestDeleteBucketCleanupKeepsRulesWrittenAfterItsRead(t *testing.T) {
+	mc := &lateOwnerMeta{fakeMeta: newFakeMeta(t), key: handlers.TableKey(model.TableBucketCORS, "reused")}
+	server := corsServer(t, mc)
+	require.Equal(t, http.StatusOK, send(t, server, http.MethodPut, "/reused", keyOwner, nil, nil).Code)
+	require.Equal(t, http.StatusOK, putCORS(t, server, "reused", keyOwner).Code)
+
+	other := corsServer(t, mc)
+	mc.onRead = func() {
+		require.Equal(t, http.StatusOK, send(t, other, http.MethodPut, "/reused", keyOther, nil, nil).Code)
+		require.Equal(t, http.StatusOK, putCORS(t, other, "reused", keyOther).Code)
+	}
+	require.Equal(t, http.StatusNoContent, send(t, server, http.MethodDelete, "/reused", keyOwner, nil, nil).Code)
+	require.Nil(t, mc.onRead, "the cleanup read the row")
 
 	rr := send(t, other, http.MethodGet, "/reused?cors", keyOther, nil, nil)
 	require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())

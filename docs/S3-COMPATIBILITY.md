@@ -60,11 +60,12 @@ Served sub-resources: bucket `cors`, `tagging`, `versioning`, `versions`, `locat
 
 ### Bucket CORS
 
-`PutBucketCors`, `GetBucketCors` and `DeleteBucketCors` are served, with the validation, limits and error messages of S3. `OPTIONS` on a bucket or object answers the preflight, and a request with an `Origin` that a rule allows gets the `Access-Control-*` headers on every answer, refusals included, as on S3. Two differences from S3:
+`PutBucketCors`, `GetBucketCors` and `DeleteBucketCors` are served, with the validation, limits and error messages of S3. `OPTIONS` on a bucket or object answers the preflight, and a request with an `Origin` that a rule allows gets the `Access-Control-*` headers on every answer, refusals included, as on S3. Three differences from S3:
 
 | Request | S3 | Predastore |
 | --- | --- | --- |
 | Preflight to a bucket that does not exist | `403 AccessForbidden`, "CORSResponse: Bucket not found" | `403 AccessForbidden`, "CORSResponse: CORS is not enabled for this bucket". The S3 answer needs a bucket read on every unauthenticated preflight only to choose the message. |
+| Preflight after `DeleteBucket` left the CORS rules behind (an older gate deleted the bucket, or the cleanup failed) | "Bucket not found", or the rules of the bucket that now has the name | Answered from the rules left behind until they are replaced or deleted. `GetBucketCors` and authorized requests never use them: those check that the rules belong to the current bucket. |
 | `PutBucketCors` with `x-amz-checksum-sha512`, `-md5`, `-xxhash64`, `-xxhash3` or `-xxhash128` | Verified and accepted | `400 InvalidRequest` naming the algorithm. `Content-MD5` and the CRC32, CRC32C, CRC64NVME, SHA1 and SHA256 checksums are verified; the SDKs send CRC32 by default. |
 
 A gate applies a change made through another gate within 5 seconds. `GetBucketCors` always reads the stored rules.

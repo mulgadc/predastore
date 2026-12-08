@@ -2,8 +2,6 @@ package gate
 
 import (
 	"bytes"
-	"crypto/md5"
-	"encoding/base64"
 	"fmt"
 	"io"
 	"log/slog"
@@ -43,9 +41,7 @@ func benchGate(b *testing.B) *Server {
 		Blob: newMemBlob(), RS: RS{Data: 2, Parity: 1}, BlobNodeIDs: []config.NodeID{1, 2, 3},
 	})
 	doc := []byte(benchCORSDoc)
-	sum := md5.Sum(doc)
-	req := benchSigned(b, http.MethodPut, "/owner-bucket?cors", doc, map[string]string{
-		"Content-MD5": base64.StdEncoding.EncodeToString(sum[:])})
+	req := benchSigned(b, http.MethodPut, "/owner-bucket?cors", doc, map[string]string{"Content-MD5": contentMD5(doc)})
 	// Not checked: a build without CORS refuses the rules, and then this
 	// measures the same requests without them.
 	benchServe(server, req, doc)

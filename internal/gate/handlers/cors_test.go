@@ -77,8 +77,6 @@ func lowerCORSHeaders(h http.Header) map[string]string {
 
 const originA = "https://a.example.com"
 
-func intPtr(n int) *int { return &n }
-
 func corsBody(t *testing.T, rules ...corsRule) []byte {
 	t.Helper()
 	body, err := xml.Marshal(corsConfiguration{Xmlns: s3Namespace, Rules: rules})
@@ -90,7 +88,7 @@ func corsBody(t *testing.T, rules ...corsRule) []byte {
 // actual-request cases.
 var captureRules = []corsRule{
 	{ID: "r1", AllowedOrigins: []string{originA}, AllowedMethods: []string{"GET", "PUT", "HEAD"},
-		AllowedHeaders: []string{"*"}, ExposeHeaders: []string{"ETag", "x-amz-request-id"}, MaxAgeSeconds: intPtr(300)},
+		AllowedHeaders: []string{"*"}, ExposeHeaders: []string{"ETag", "x-amz-request-id"}, MaxAgeSeconds: new(300)},
 	{AllowedOrigins: []string{"*"}, AllowedMethods: []string{"GET"}},
 	{AllowedOrigins: []string{"https://*.wild.example"}, AllowedMethods: []string{"DELETE"}, AllowedHeaders: []string{"x-amz-*"}},
 }
@@ -125,8 +123,8 @@ func TestParseCORSConfigurationMatchesAWS(t *testing.T) {
 			_, err := parseCORSConfiguration(tc.body)
 
 			require.NotNil(t, err)
-			assert.Equal(t, wantCode, err.code)
-			assert.Equal(t, wantMessage, err.message)
+			assert.Equal(t, wantCode, string(err.Code))
+			assert.Equal(t, wantMessage, err.Message)
 		})
 	}
 }
@@ -138,7 +136,7 @@ func TestParseCORSConfigurationKeepsRulesAsSent(t *testing.T) {
 
 	// AWS accepts a negative MaxAgeSeconds and a rule ID of exactly 255.
 	rules, err = parseCORSConfiguration(corsBody(t, corsRule{ID: strings.Repeat("i", 255),
-		AllowedOrigins: []string{originA}, AllowedMethods: []string{"GET"}, MaxAgeSeconds: intPtr(-1)}))
+		AllowedOrigins: []string{originA}, AllowedMethods: []string{"GET"}, MaxAgeSeconds: new(-1)}))
 	require.Nil(t, err)
 	assert.Equal(t, -1, *rules[0].MaxAgeSeconds)
 }

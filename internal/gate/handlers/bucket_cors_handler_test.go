@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/mulgadc/predastore/internal/gate/chunked"
 	"github.com/mulgadc/predastore/internal/gate/model"
 	"github.com/mulgadc/predastore/internal/meta"
 	"github.com/stretchr/testify/assert"
@@ -104,68 +103,4 @@ func TestGetBucketCorsWhenTheRulesCannotBeRead(t *testing.T) {
 	rr := httptest.NewRecorder()
 	GetBucketCors(unreachableMeta{newFakeMeta()}, d.cache).ServeHTTP(rr, req)
 	assert.Equal(t, http.StatusInternalServerError, rr.Code)
-}
-
-func TestCORSOperationWithoutAuthorizedBucket(t *testing.T) {
-	d := newDeclaredCORS()
-	req := httptest.NewRequest(http.MethodGet, "/gone?cors", nil).
-		WithContext(WithBucket(context.Background(), model.Bucket{Name: "gone"}))
-	rr := httptest.NewRecorder()
-	GetBucketCors(d.mc, d.cache).ServeHTTP(rr, req)
-	assert.Equal(t, http.StatusNotFound, rr.Code)
-	assert.Contains(t, rr.Body.String(), "<Code>NoSuchBucket</Code>")
-}
-
-func TestPutBucketCorsDigests(t *testing.T) {
-	body := corsBody(t, captureRules[0])
-	crc, _ := chunked.Checksum("x-amz-checksum-crc32", body)
-	for _, tc := range []struct {
-		name    string
-		headers map[string]string
-		status  int
-		code    string
-	}{
-		{"none", nil, http.StatusBadRequest, "InvalidRequest"},
-		{"crc32", map[string]string{"X-Amz-Checksum-Crc32": crc}, http.StatusOK, ""},
-		{"wrong crc32", map[string]string{"X-Amz-Checksum-Crc32": "AAAAAA=="}, http.StatusBadRequest, "BadDigest"},
-		{"sha512", map[string]string{"X-Amz-Checksum-Sha512": "AAAA"}, http.StatusBadRequest, "InvalidRequest"},
-		{"declared crc32 not sent", map[string]string{"X-Amz-Sdk-Checksum-Algorithm": "CRC32",
-			"Content-MD5": base64.StdEncoding.EncodeToString(md5Sum(body))}, http.StatusBadRequest, "InvalidRequest"},
-		{"declared crc32 sent", map[string]string{"X-Amz-Sdk-Checksum-Algorithm": "CRC32", "X-Amz-Checksum-Crc32": crc},
-			http.StatusOK, ""},
-		{"bad md5", map[string]string{"Content-MD5": "not base64"}, http.StatusBadRequest, "InvalidDigest"},
-		{"wrong md5", map[string]string{"Content-MD5": base64.StdEncoding.EncodeToString(make([]byte, md5.Size))},
-			http.StatusBadRequest, "BadDigest"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			d := newDeclaredCORS()
-			req := httptest.NewRequest(http.MethodPut, "/declared?cors", bytes.NewReader(body)).WithContext(bucketCtx("declared"))
-			for k, v := range tc.headers {
-				req.Header.Set(k, v)
-			}
-			rr := httptest.NewRecorder()
-			PutBucketCors(d.mc, d.cache).ServeHTTP(rr, req)
-			assert.Equal(t, tc.status, rr.Code, rr.Body.String())
-			if tc.code != "" {
-				assert.Contains(t, rr.Body.String(), "<Code>"+tc.code+"</Code>")
-			}
-		})
-	}
-}
-
-func TestPutBucketCorsLimits(t *testing.T) {
-	d := newDeclaredCORS()
-
-	rr := d.do(t, http.MethodPut, PutBucketCors, bytes.Repeat([]byte(" "), maxCORSBody+1))
-	assert.Equal(t, http.StatusBadRequest, rr.Code)
-	assert.Contains(t, rr.Body.String(), "<MaxMessageLengthBytes>65536</MaxMessageLengthBytes>")
-
-	rr = d.do(t, http.MethodPut, PutBucketCors, []byte("<CORSConfiguration>"))
-	assert.Equal(t, http.StatusBadRequest, rr.Code)
-	assert.Contains(t, rr.Body.String(), "<Code>MalformedXML</Code>")
-}
-
-func md5Sum(b []byte) []byte {
-	sum := md5.Sum(b)
-	return sum[:]
 }

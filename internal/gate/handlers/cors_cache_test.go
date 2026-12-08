@@ -161,7 +161,7 @@ func TestCORSRecordKeepsAZeroMaxAge(t *testing.T) {
 	storeCORSRow(t, mc, "b", corsRecord{Rules: []corsRule{{AllowedOrigins: []string{originA},
 		AllowedMethods: []string{"GET"}, MaxAgeSeconds: &zero}}})
 
-	rec, err := readCORSRecord(context.Background(), mc, "b")
+	rec, _, err := readCORSRecord(context.Background(), mc, "b")
 
 	require.NoError(t, err)
 	require.NotNil(t, rec.Rules[0].MaxAgeSeconds)

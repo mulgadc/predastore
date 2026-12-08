@@ -26,37 +26,24 @@ func preflightReq(ctx context.Context, target string, headers map[string]string)
 	return req
 }
 
+// The two refusals a router-level replay of the capture cannot tell apart from
+// the bucket alone: no rules at all, and rules that do not match.
 func TestPreflightRefusals(t *testing.T) {
-	bucketOnly := WithBucket(context.Background(), model.Bucket{Name: "b"})
-	object := WithObject(bucketOnly, model.Object{Bucket: model.Bucket{Name: "b"}, Key: "k"})
-	withOrigin := map[string]string{"Origin": originA, "Access-Control-Request-Method": "POST"}
+	ctx := WithBucket(context.Background(), model.Bucket{Name: "b"})
+	headers := map[string]string{"Origin": originA, "Access-Control-Request-Method": "POST"}
 
 	for _, tc := range []struct {
-		name    string
-		ctx     context.Context
-		headers map[string]string
-		rec     *corsRecord
-		status  int
-		want    []string
+		name string
+		rec  *corsRecord
+		want []string
 	}{
-		{"no origin", bucketOnly, nil, &corsRecord{Rules: captureRules}, http.StatusBadRequest,
-			[]string{"<Code>BadRequest</Code>"}},
-		{"lower-case method", bucketOnly, map[string]string{"Origin": originA, "Access-Control-Request-Method": "get"}, nil,
-			http.StatusBadRequest, []string{"Invalid Access-Control-Request-Method: get"}},
-		{"no bucket", context.Background(), withOrigin, nil, http.StatusBadRequest, []string{"<Code>BadRequest</Code>"}},
-		{"no rules", bucketOnly, withOrigin, nil, http.StatusForbidden,
-			[]string{corsNotEnabled, "<Method>POST</Method>", "<ResourceType>BUCKET</ResourceType>"}},
-		{"bucket, no match", bucketOnly, withOrigin, &corsRecord{Rules: captureRules}, http.StatusForbidden,
-			[]string{"<ResourceType>BUCKET</ResourceType>"}},
-		{"object, no match", object, withOrigin, &corsRecord{Rules: captureRules}, http.StatusForbidden,
-			[]string{"<ResourceType>OBJECT</ResourceType>"}},
-		{"no request method", bucketOnly, map[string]string{"Origin": originA}, &corsRecord{Rules: captureRules},
-			http.StatusForbidden, []string{"<Method>OPTIONS</Method>"}},
+		{"no rules", nil, []string{corsNotEnabled, "<Method>POST</Method>", "<ResourceType>BUCKET</ResourceType>"}},
+		{"bucket, no match", &corsRecord{Rules: captureRules}, []string{"<ResourceType>BUCKET</ResourceType>"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rr := httptest.NewRecorder()
-			PreflightCORS(newFakeMeta(), cacheWithRules("b", tc.rec)).ServeHTTP(rr, preflightReq(tc.ctx, "/b/k", tc.headers))
-			assert.Equal(t, tc.status, rr.Code)
+			PreflightCORS(newFakeMeta(), cacheWithRules("b", tc.rec)).ServeHTTP(rr, preflightReq(ctx, "/b", headers))
+			assert.Equal(t, http.StatusForbidden, rr.Code)
 			for _, w := range tc.want {
 				assert.Contains(t, rr.Body.String(), w)
 			}
@@ -65,23 +52,29 @@ func TestPreflightRefusals(t *testing.T) {
 	}
 }
 
-func TestPreflightMatch(t *testing.T) {
-	ctx := WithBucket(context.Background(), model.Bucket{Name: "b"})
-	rr := httptest.NewRecorder()
-	PreflightCORS(newFakeMeta(), cacheWithRules("b", &corsRecord{Rules: captureRules})).ServeHTTP(rr,
-		preflightReq(ctx, "/b", map[string]string{"Origin": originA, "Access-Control-Request-Method": "PUT"}))
-	assert.Equal(t, http.StatusOK, rr.Code)
-	assert.Equal(t, originA, rr.Header().Get("Access-Control-Allow-Origin"))
-}
+// The idle-upload abort sets a read deadline through the response writer, so
+// the CORS wrapper must let it reach the connection.
+func TestCORSWrapperKeepsTheConnectionReachable(t *testing.T) {
+	deadline := make(chan error, 1)
+	wrapped := CORSResponses(newFakeMeta(), cacheWithRules("b", &corsRecord{Rules: captureRules}))(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			deadline <- http.NewResponseController(w).SetReadDeadline(time.Now().Add(time.Minute))
+			w.WriteHeader(http.StatusOK)
+		}))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wrapped.ServeHTTP(w, r.WithContext(WithBucket(r.Context(), model.Bucket{Name: "b"})))
+	}))
+	defer srv.Close()
 
-// A store that cannot be read is not "no rules": the browser is told to retry
-// rather than that the bucket refuses it.
-func TestPreflightWhenTheStoreIsUnreachable(t *testing.T) {
-	ctx := WithBucket(context.Background(), model.Bucket{Name: "b"})
-	rr := httptest.NewRecorder()
-	PreflightCORS(unreachableMeta{newFakeMeta()}, NewBucketCache(nil)).ServeHTTP(rr,
-		preflightReq(ctx, "/b", map[string]string{"Origin": originA, "Access-Control-Request-Method": "GET"}))
-	assert.Equal(t, http.StatusServiceUnavailable, rr.Code)
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/b/k", nil)
+	require.NoError(t, err)
+	req.Header.Set("Origin", originA)
+	resp, err := srv.Client().Do(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	assert.Equal(t, originA, resp.Header.Get("Access-Control-Allow-Origin"), "the wrapper was in place")
+	assert.NoError(t, <-deadline)
 }
 
 // serveWithCORS runs next behind the CORS wrapper for a GET with a matching

@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/mulgadc/predastore/internal/gate/model"
 )
 
 // s3Namespace is the namespace S3 declares on the documents it returns.
@@ -49,25 +51,17 @@ type corsRule struct {
 	AllowedHeaders []string `json:"allowedHeaders,omitempty" xml:"AllowedHeader"`
 }
 
-// corsConfigError is a refused configuration: the S3 code and message.
-type corsConfigError struct {
-	code    string
-	message string
-}
+var errCORSMalformedXML = model.NewS3Error(model.ErrMalformedXML,
+	"The XML you provided was not well-formed or did not validate against our published schema", http.StatusBadRequest)
 
-func (e *corsConfigError) Error() string { return e.code + ": " + e.message }
-
-var errCORSMalformedXML = &corsConfigError{"MalformedXML",
-	"The XML you provided was not well-formed or did not validate against our published schema"}
-
-func corsInvalid(message string) *corsConfigError {
-	return &corsConfigError{"InvalidRequest", message}
+func corsInvalid(message string) *model.S3Error {
+	return model.NewS3Error(model.ErrInvalidRequest, message, http.StatusBadRequest)
 }
 
 // parseCORSConfiguration decodes and validates a PutBucketCors body, with the
 // codes and messages S3 answers. The rules keep the client's order, because
 // the first rule that matches a request is the one applied.
-func parseCORSConfiguration(body []byte) ([]corsRule, *corsConfigError) {
+func parseCORSConfiguration(body []byte) ([]corsRule, *model.S3Error) {
 	var doc corsConfiguration
 	if err := xml.Unmarshal(body, &doc); err != nil {
 		return nil, errCORSMalformedXML

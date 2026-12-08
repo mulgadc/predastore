@@ -219,7 +219,6 @@ func TestPreflightIsNotAnS3Operation(t *testing.T) {
 	for _, route := range s3api.Routes() {
 		assert.NotEqual(t, http.MethodOptions, route.Method, route.ID)
 	}
-	assert.NotContains(t, s3api.Operations(), "OPTIONS")
 
 	rr := send(t, corsServer(t, nil), http.MethodOptions, "/", "", nil, map[string]string{"Origin": origin})
 	assert.Equal(t, http.StatusMethodNotAllowed, rr.Code)
@@ -262,57 +261,61 @@ func TestActualResponsesCarryCORSHeaders(t *testing.T) {
 		name   string
 		req    func(t *testing.T) *http.Request
 		status int
+		code   string
 	}{
 		{"signed listing", func(t *testing.T) *http.Request {
 			return signedWith(t, http.MethodGet, "/owner-bucket?list-type=2", keyOwner, withOrigin)
-		}, http.StatusOK},
+		}, http.StatusOK, ""},
 		{"signed GET of an absent key", func(t *testing.T) *http.Request {
 			return signedWith(t, http.MethodGet, "/owner-bucket/nope.txt", keyOwner, withOrigin)
-		}, http.StatusNotFound},
+		}, http.StatusNotFound, "NoSuchKey"},
 		{"presigned GET of an absent key", func(t *testing.T) *http.Request {
 			return presigned(t, http.MethodGet, "/owner-bucket/nope.txt", keyOwner, time.Now().UTC(), time.Hour, withOrigin)
-		}, http.StatusNotFound},
+		}, http.StatusNotFound, "NoSuchKey"},
 		{"signed HEAD of an absent key", func(t *testing.T) *http.Request {
 			return signedWith(t, http.MethodHead, "/owner-bucket/nope.txt", keyOwner, withOrigin)
-		}, http.StatusNotFound},
+		}, http.StatusNotFound, ""},
 		{"IAM refusal", func(t *testing.T) *http.Request {
 			return signedWith(t, http.MethodGet, "/owner-bucket/nope.txt", keyCORSReadOnly, withOrigin)
-		}, http.StatusForbidden},
+		}, http.StatusForbidden, "AccessDenied"},
 		{"cross-account refusal", func(t *testing.T) *http.Request {
 			return signedWith(t, http.MethodGet, "/owner-bucket/nope.txt", keyOther, withOrigin)
-		}, http.StatusForbidden},
+		}, http.StatusForbidden, "AccessDenied"},
 		{"unsigned", func(t *testing.T) *http.Request {
 			req := httptest.NewRequest(http.MethodGet, "/owner-bucket/obj.txt", nil)
 			req.Header.Set("Origin", origin)
 			return req
-		}, http.StatusForbidden},
+		}, http.StatusForbidden, "AccessDenied"},
 		{"bad signature", func(t *testing.T) *http.Request {
 			req := signedWith(t, http.MethodGet, "/owner-bucket/obj.txt", keyOwner, withOrigin)
 			req.Header.Set("Authorization", req.Header.Get("Authorization")[:len(req.Header.Get("Authorization"))-4]+"0000")
 			return req
-		}, http.StatusForbidden},
+		}, http.StatusForbidden, "SignatureDoesNotMatch"},
 		{"expired presigned URL", func(t *testing.T) *http.Request {
 			return presigned(t, http.MethodGet, "/owner-bucket/obj.txt", keyOwner, time.Now().UTC().Add(-2*time.Hour), time.Hour, withOrigin)
-		}, http.StatusForbidden},
+		}, http.StatusForbidden, "AccessDenied"},
 		{"skewed clock", func(t *testing.T) *http.Request {
 			req := httptest.NewRequest(http.MethodGet, "/owner-bucket/obj.txt", nil)
 			req.Header.Set("Origin", origin)
 			signTestReq(t, req, nil, keyOwner, secret, "ap-southeast-2", "s3", withSignTime(time.Now().UTC().Add(-30*time.Minute)))
 			return req
-		}, http.StatusForbidden},
+		}, http.StatusForbidden, "RequestTimeTooSkewed"},
 		{"unknown access key", func(t *testing.T) *http.Request {
 			return signedWith(t, http.MethodGet, "/owner-bucket/obj.txt", "AKIAUNKNOWN", withOrigin)
-		}, http.StatusForbidden},
+		}, http.StatusForbidden, "InvalidAccessKeyId"},
 		// This gate has no blob nodes to store an object on, so the presigned
 		// PUT is one IAM refuses; e2e covers one that stores.
 		{"presigned PUT refused by IAM", func(t *testing.T) *http.Request {
 			return presigned(t, http.MethodPut, "/owner-bucket/p.txt", keyCORSReadOnly, time.Now().UTC(), time.Hour, withOrigin)
-		}, http.StatusForbidden},
+		}, http.StatusForbidden, "AccessDenied"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rr := serve(server, tc.req(t))
 
 			require.Equal(t, tc.status, rr.Code, "body: %s", rr.Body.String())
+			if tc.code != "" {
+				assert.Contains(t, rr.Body.String(), "<Code>"+tc.code+"</Code>")
+			}
 			assert.Equal(t, want, responseCORSHeaders(rr))
 		})
 	}

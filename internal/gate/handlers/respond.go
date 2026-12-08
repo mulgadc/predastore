@@ -184,13 +184,5 @@ func HandleError(w http.ResponseWriter, r *http.Request, err error) {
 		}
 	}
 
-	s3error.RequestId = uuid.NewV4().String()
-	s3error.HostId = r.Host
-	otelsetup.SetRequestErrorCode(r.Context(), s3error.Code)
-
-	w.Header().Set("Content-Type", "application/xml")
-	w.WriteHeader(statusCode)
-	if err := xml.NewEncoder(w).Encode(s3error); err != nil {
-		slog.DebugContext(r.Context(), "failed to encode XML error response", "error", err)
-	}
+	writeS3ErrorBody(w, r, statusCode, s3error)
 }

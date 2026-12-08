@@ -37,11 +37,7 @@ func PreflightCORS(mc MetaClient, cache *BucketCache) http.Handler {
 			return
 		}
 
-		bucket, ok := BucketFrom(ctx)
-		if !ok {
-			WriteS3Error(w, r, http.StatusBadRequest, string(model.ErrBadRequest), "A preflight must name a bucket")
-			return
-		}
+		bucket, _ := BucketFrom(ctx) // both OPTIONS routes resolve the bucket first
 		rec, err := cache.cors.lookup(ctx, mc, bucket.Name)
 		if err != nil {
 			slog.WarnContext(ctx, "CORS rules not read for a preflight", "bucket", bucket.Name, "error", err)
