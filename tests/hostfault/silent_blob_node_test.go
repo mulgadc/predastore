@@ -119,6 +119,17 @@ type gate struct {
 // the silent peer. Host 1 dials node 5 over QUIC and never gets an answer.
 func startHostWithSilentBlobNode(t *testing.T, peer *silentPeer) gate {
 	t.Helper()
+	return startHost(t, []config.Node{
+		{ID: 2, Role: config.RoleMeta, Port: freeUDPPort(t)},
+		{ID: 3, Role: config.RoleBlob, Port: freeUDPPort(t)},
+		{ID: 4, Role: config.RoleBlob, Port: freeUDPPort(t)},
+	}, config.Node{ID: 5, Role: config.RoleBlob, Port: peer.port()})
+}
+
+// startHost runs host 1, a gate and the given nodes, in a cluster whose host 2
+// holds only the silent node at 127.0.0.2.
+func startHost(t *testing.T, local []config.Node, silent config.Node) gate {
+	t.Helper()
 	certPath, keyPath, roots := testcerts.Generate(t)
 
 	secret := make([]byte, 32)
@@ -135,16 +146,13 @@ func startHostWithSilentBlobNode(t *testing.T, peer *silentPeer) gate {
 		Hosts: []config.Host{
 			{
 				ID: 1, Addr: "127.0.0.1", DataDir: t.TempDir(), TLSCert: certPath, TLSKey: keyPath,
-				Nodes: []config.Node{
+				Nodes: append([]config.Node{
 					{ID: 1, Role: config.RoleGate, Port: gatePort, BindAddr: "127.0.0.1"},
-					{ID: 2, Role: config.RoleMeta, Port: freeUDPPort(t)},
-					{ID: 3, Role: config.RoleBlob, Port: freeUDPPort(t)},
-					{ID: 4, Role: config.RoleBlob, Port: freeUDPPort(t)},
-				},
+				}, local...),
 			},
 			{
 				ID: 2, Addr: "127.0.0.2", DataDir: t.TempDir(), TLSCert: certPath, TLSKey: keyPath,
-				Nodes: []config.Node{{ID: 5, Role: config.RoleBlob, Port: peer.port()}},
+				Nodes: []config.Node{silent},
 			},
 		},
 		Buckets: []config.Bucket{{Name: bucket, Region: region, AccountID: account}},
@@ -175,7 +183,14 @@ func startHostWithSilentBlobNode(t *testing.T, peer *silentPeer) gate {
 
 func (g gate) do(t *testing.T, method, key string, body []byte) (int, []byte) {
 	t.Helper()
-	url := g.base + "/" + bucket + "/" + key
+	return g.doAt(t, method, "/"+bucket+"/"+key, body)
+}
+
+// doAt sends a signed request to a path on the gate, for a request that names
+// a bucket other than the configured one.
+func (g gate) doAt(t *testing.T, method, path string, body []byte) (int, []byte) {
+	t.Helper()
+	url := g.base + path
 	req, err := http.NewRequest(method, url, bytes.NewReader(body)) //nolint:noctx // bounded by the client and the test.
 	require.NoError(t, err)
 	req.ContentLength = int64(len(body))
