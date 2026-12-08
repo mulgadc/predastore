@@ -718,8 +718,8 @@ SKIP|s3tests/functional/test_s3.py::test_object_raw_get_bucket_acl
 FAIL|s3tests/functional/test_s3.py::test_object_raw_get_bucket_gone
 PASS|s3tests/functional/test_s3.py::test_object_raw_get_object_acl
 FAIL|s3tests/functional/test_s3.py::test_object_raw_get_object_gone
-FAIL|s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_not_expired
-FAIL|s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_not_expired_tenant
+PASS|s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_not_expired
+PASS|s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_not_expired_tenant
 FAIL|s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_out_max_range
 FAIL|s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_out_positive_range
 FAIL|s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_out_range_zero
