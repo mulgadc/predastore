@@ -82,16 +82,19 @@ func BenchmarkPutObjectRealStoreDegraded(b *testing.B) {
 
 // BenchmarkPutObjectRealStoreClosedConnection is an RS(2,1) write whose first
 // Put of one shard fails on a closed connection, at the common chunk size and
-// the largest one-stripe object. The backoff before the resend is skipped.
+// the largest one-stripe object, with the resend backoff skipped and as shipped.
 func BenchmarkPutObjectRealStoreClosedConnection(b *testing.B) {
 	for _, sz := range []struct {
-		name string
-		size int
-	}{{"4MiB", 4 << 20}, {"8MiB", 8 << 20}} {
+		name    string
+		size    int
+		backoff bool
+	}{{"4MiB", 4 << 20, false}, {"8MiB", 8 << 20, false}, {"4MiB/backoff", 4 << 20, true}, {"8MiB/backoff", 8 << 20, true}} {
 		b.Run("rs-2-1/"+sz.name, func(b *testing.B) {
 			quietLogs(b)
 			g := newRealStoreGate(b, rsProfiles[0])
-			g.cfg.shardRetryBackoff = noShardRetryWait
+			if !sz.backoff {
+				g.cfg.shardRetryBackoff = noShardRetryWait
+			}
 			g.bc.arm(shardFaults{closeOnce: []uint32{1}})
 			body := bytes.Repeat([]byte("x"), sz.size)
 			b.SetBytes(int64(sz.size))

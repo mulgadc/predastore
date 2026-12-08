@@ -118,6 +118,16 @@ type writeResult struct {
 	resentBy time.Time
 }
 
+// shardContext bounds a call to one position: a resent position keeps the
+// resend's deadline, so its Commit or Abort cannot extend the request.
+func (r writeResult) shardContext(ctx context.Context, index int) (context.Context, context.CancelFunc) {
+	if slices.Contains(r.resent, index) {
+		return context.WithDeadline(ctx, r.resentBy)
+	}
+
+	return ctx, func() {}
+}
+
 func (r writeResult) landedCount() int {
 	n := 0
 	for _, ok := range r.landed {
@@ -502,9 +512,9 @@ func resendClosed(
 			result.resent = append(result.resent, i)
 		}
 	}
-	if len(errs) > 0 {
+	if landed := result.landedCount(); landed < cfg.TotalShards() {
 		slog.WarnContext(ctx, "Shard write still short after a resend", "sent", len(pending),
-			"landed", result.landedCount(), "total", cfg.TotalShards(), "err", errors.Join(errs...))
+			"landed", landed, "total", cfg.TotalShards(), "err", errors.Join(errs...))
 	}
 
 	return ctx.Err()
@@ -979,12 +989,8 @@ func commitShards(
 ) (superseded int, err error) {
 	var lost, durable atomic.Int64
 	forEachShard(*written, func(index int, node config.NodeID) {
-		cctx := ctx
-		if slices.Contains(written.resent, index) {
-			var cancel context.CancelFunc
-			cctx, cancel = context.WithDeadline(ctx, written.resentBy)
-			defer cancel()
-		}
+		cctx, cancel := written.shardContext(ctx, index)
+		defer cancel()
 		overtaken, err := bc.Commit(cctx, node, blob.CommitRequest{
 			Key:   objectHash,
 			Index: uint32(index), //nolint:gosec // G115: index bounded by DataShards + ParityShards (small uint).
@@ -1065,7 +1071,9 @@ func logAmbiguousResolution(
 // Nothing references them either way, so a failure is logged and not returned.
 func abortShards(ctx context.Context, bc BlobClient, objectHash [32]byte, place ObjectToShardNodes, written writeResult) {
 	forEachShard(written, func(index int, node config.NodeID) {
-		err := bc.Abort(ctx, node, blob.CommitRequest{
+		actx, cancel := written.shardContext(ctx, index)
+		defer cancel()
+		err := bc.Abort(actx, node, blob.CommitRequest{
 			Key:   objectHash,
 			Index: uint32(index), //nolint:gosec // G115: index bounded by DataShards + ParityShards (small uint).
 			Epoch: place.WriteEpoch,

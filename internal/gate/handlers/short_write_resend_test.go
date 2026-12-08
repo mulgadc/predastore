@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"context"
+	"io"
+	"sync"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -173,15 +175,35 @@ func TestAClosedHandoffConnectionIsSentAgainToTheHandoffNode(t *testing.T) {
 }
 
 // stalledCommitBlob is a flakyPutBlob whose Commit of one position waits until
-// its context ends, as a node that takes the shard and then stalls does.
+// its context ends, as a node that takes the shard and then stalls does. It
+// records the deadline each Put and Commit of that position carried.
 type stalledCommitBlob struct {
 	*flakyPutBlob
 
 	index uint32
+
+	mu              sync.Mutex
+	putDeadlines    []time.Time
+	commitDeadlines []time.Time
+}
+
+func (b *stalledCommitBlob) Put(ctx context.Context, node config.NodeID, req blob.PutRequest, body io.Reader) (*blob.PutResponse, error) {
+	if req.Index == b.index {
+		deadline, _ := ctx.Deadline()
+		b.mu.Lock()
+		b.putDeadlines = append(b.putDeadlines, deadline)
+		b.mu.Unlock()
+	}
+
+	return b.flakyPutBlob.Put(ctx, node, req, body)
 }
 
 func (b *stalledCommitBlob) Commit(ctx context.Context, node config.NodeID, req blob.CommitRequest) (bool, error) {
 	if req.Index == b.index {
+		deadline, _ := ctx.Deadline()
+		b.mu.Lock()
+		b.commitDeadlines = append(b.commitDeadlines, deadline)
+		b.mu.Unlock()
 		<-ctx.Done()
 
 		return false, ctx.Err()
@@ -219,7 +241,53 @@ func TestAStalledCommitOfAResentShardIsBounded(t *testing.T) {
 		assert.Equal(t, 2, flaky.putsOn(1), "the resend landed")
 		assert.Equal(t, 2, got.written.committed)
 		assert.True(t, got.written.degraded())
+		bc.mu.Lock()
+		defer bc.mu.Unlock()
+		require.Len(t, bc.putDeadlines, 2)
+		require.Len(t, bc.commitDeadlines, 1, "the resent shard is committed")
+		assert.True(t, bc.putDeadlines[0].IsZero(), "the first pass has no added deadline")
+		require.False(t, bc.putDeadlines[1].IsZero())
+		assert.Equal(t, bc.putDeadlines[1], bc.commitDeadlines[0], "the resend's Put and Commit share one deadline")
 	case <-time.After(time.Minute):
 		t.Fatal("a stalled commit of a resent shard held the write past its bound")
+	}
+}
+
+// stalledAbortBlob is a fakeBlob whose Abort waits until its context ends.
+type stalledAbortBlob struct {
+	*fakeBlob
+}
+
+func (b *stalledAbortBlob) Abort(ctx context.Context, _ config.NodeID, _ blob.CommitRequest) error {
+	<-ctx.Done()
+
+	return ctx.Err()
+}
+
+var _ BlobClient = (*stalledAbortBlob)(nil)
+
+func TestAStalledAbortOfAResentShardIsBounded(t *testing.T) {
+	t.Parallel()
+
+	bc := &stalledAbortBlob{fakeBlob: newFakeBlob()}
+	written := writeResult{
+		landed:   []bool{false, true, false},
+		holders:  []config.NodeID{1, 2, 3},
+		resent:   []int{1},
+		resentBy: time.Now().Add(50 * time.Millisecond),
+	}
+	place := ObjectToShardNodes{WriteEpoch: 1}
+
+	done := make(chan struct{})
+	go func() {
+		abortShards(context.Background(), bc, model.ObjectHash("b", "k"), place, written)
+		close(done)
+	}()
+
+	// The request never ends, so only the resend deadline can end the abort.
+	select {
+	case <-done:
+	case <-time.After(time.Minute):
+		t.Fatal("a stalled abort of a resent shard held the request past its bound")
 	}
 }
