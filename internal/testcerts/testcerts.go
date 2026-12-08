@@ -22,7 +22,7 @@ import (
 // Generate creates a self-signed cert/key in t.TempDir() with SANs covering
 // `localhost` and `127.0.0.1`, writes them as PEM files, and returns the file
 // paths plus an *x509.CertPool that trusts the generated cert.
-func Generate(t *testing.T) (certPath, keyPath string, pool *x509.CertPool) {
+func Generate(t testing.TB) (certPath, keyPath string, pool *x509.CertPool) {
 	t.Helper()
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

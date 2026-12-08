@@ -167,7 +167,7 @@ func (f *fakeMeta) Status(context.Context, config.NodeID) (meta.MetaStatus, erro
 }
 
 // newFakeMeta seeds the bucket table the way CreateBucket would.
-func newFakeMeta(t *testing.T, buckets ...model.BucketMetadata) *fakeMeta {
+func newFakeMeta(t testing.TB, buckets ...model.BucketMetadata) *fakeMeta {
 	t.Helper()
 	f := &fakeMeta{rows: make(map[string][]byte)}
 	for _, b := range buckets {
