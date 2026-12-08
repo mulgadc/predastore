@@ -119,10 +119,13 @@ s3tests/functional/test_s3.py::test_post_object_tags_anonymous_request  # POST o
 s3tests/functional/test_s3.py::test_post_object_tags_authenticated_request  # POST object upload not implemented
 s3tests/functional/test_s3.py::test_post_object_upload_checksum  # POST object upload not implemented
 
-# --- Server-side encryption and encrypted copy (not implemented; no bead) ---
-marker:encryption        # SSE and encrypted copy/copy-part not implemented
-marker:sse_s3            # SSE-S3 not implemented
-marker:bucket_encryption # bucket default encryption not implemented
+# --- Server-side encryption and encrypted copy ---
+# Every object is SSE-S3 (AES256), and the SSE-S3 cases that pass are kept
+# measured by the baseline guard. SSE-C is refused, as on an S3 bucket that
+# blocks it, and SSE-KMS is refused because there is no KMS; those cases fail.
+marker:encryption        # SSE-C and SSE-KMS refused by design
+marker:sse_s3            # bucket default encryption config not served (mulga-twoze)
+marker:bucket_encryption # bucket default encryption config not served (mulga-twoze)
 
 # --- Bucket logging (not implemented; no bead) ---
 marker:bucket_logging  # bucket logging not implemented
