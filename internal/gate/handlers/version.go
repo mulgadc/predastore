@@ -146,10 +146,13 @@ func objectPathVersioning(ctx context.Context, mc MetaClient, cache *BucketCache
 		return status, nil
 	}
 
-	status, err := bucketVersioning(ctx, mc, bucket)
-	if err != nil {
+	// A never-versioned bucket has no row, and Get reports that only after every
+	// replica answers, so one silent replica would hold each refill for a dial.
+	data, err := metaLeaderGet(ctx, mc, model.TableBucketVersioning, bucket)
+	if err != nil && !errors.Is(err, meta.ErrNotFound) {
 		return "", err
 	}
+	status := string(data)
 	cache.rememberVersioning(bucket, status)
 	return status, nil
 }
