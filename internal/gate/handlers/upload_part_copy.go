@@ -108,7 +108,7 @@ func UploadPartCopy(mc MetaClient, bc BlobClient, ring *placement.Ring, cache *B
 		if versionID != "" {
 			w.Header().Set("X-Amz-Copy-Source-Version-Id", versionID)
 		}
-		w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+		setSSEHeader(w.Header())
 		if err := writeXML(w, http.StatusOK,
 			CopyPartResult{ETag: partMeta.ETag, LastModified: partMeta.LastModified}); err != nil {
 			slog.DebugContext(ctx, "failed to write XML response", "error", err)

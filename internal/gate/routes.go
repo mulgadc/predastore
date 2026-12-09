@@ -51,12 +51,12 @@ func methodNotAllowed() http.Handler {
 // code as "absent"; a 501 is an error that fails the plan instead.
 //
 // A sub-resource is absent from this table when AWS answers an unset read with
-// a populated 200 -- notification, logging, accelerate and requestPayment --
+// a populated 200 -- notification, logging, accelerate, requestPayment and
+// encryption --
 // because synthesising that success would claim a control predastore does not
 // have. acl is absent for the same reason: every bucket has one, so there is no
 // not-configured code to return.
 var unsetControlCodes = map[string]string{
-	"encryption":        "ServerSideEncryptionConfigurationNotFoundError",
 	"lifecycle":         "NoSuchLifecycleConfiguration",
 	"object-lock":       "ObjectLockConfigurationNotFoundError",
 	"ownershipControls": "OwnershipControlsNotFoundError",
@@ -129,7 +129,7 @@ func (s *Server) s3Handlers(ring *placement.Ring) map[string]http.Handler {
 	mc, bc := s.cfg.Meta, s.cfg.Blob
 	cache, cfg := s.buckets, s.handlerCfg
 
-	return map[string]http.Handler{
+	built := map[string]http.Handler{
 		"ListBuckets":             handlers.ListBuckets(mc),
 		"CreateBucket":            handlers.CreateBucket(mc, cache, cfg),
 		"HeadBucket":              handlers.HeadBucket(mc, cache),
@@ -159,6 +159,10 @@ func (s *Server) s3Handlers(ring *placement.Ring) map[string]http.Handler {
 		"AbortMultipartUpload":    handlers.AbortMultipartUpload(mc, bc, cache),
 		"DeleteObject":            handlers.DeleteObject(mc, bc, cache, cfg),
 	}
+	for id, h := range built {
+		built[id] = handlers.SSEChecked(id, h)
+	}
+	return built
 }
 
 // checkHandlers refuses a table and a handler set that have drifted apart, so a

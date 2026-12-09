@@ -193,6 +193,9 @@ type S3Error struct {
 	Message                     string   `xml:"Message"`
 	ClientComputedContentSHA256 string   `xml:"ClientComputedContentSHA256,omitempty"`
 	S3ComputedContentSHA256     string   `xml:"S3ComputedContentSHA256,omitempty"`
+	ArgumentName                string   `xml:"ArgumentName,omitempty"`
+	ArgumentValue               string   `xml:"ArgumentValue,omitempty"`
+	Header                      string   `xml:"Header,omitempty"`
 	BucketName                  string   `xml:"BucketName"`
 	// The details S3 adds to a CORS refusal and to a body over its limit.
 	Method                string `xml:"Method,omitempty"`

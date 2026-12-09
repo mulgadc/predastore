@@ -187,6 +187,7 @@ func CopyObject(mc MetaClient, bc BlobClient, ring *placement.Ring, cache *Bucke
 			w.Header().Set(handoffHeader, strconv.Itoa(len(written.handoff)))
 		}
 		setVersionIDHeader(w.Header(), destTarget.versionID)
+		setSSEHeader(w.Header())
 
 		etag, _ := place.ETag()
 		modified, _ := place.ModifiedAt()

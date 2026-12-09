@@ -211,6 +211,7 @@ func CompleteMultipartUpload(mc MetaClient, bc BlobClient, ring *placement.Ring,
 			w.Header().Set(handoffHeader, strconv.Itoa(len(written.handoff)))
 		}
 		setVersionIDHeader(w.Header(), target.versionID)
+		setSSEHeader(w.Header())
 
 		if err := writeXML(w, http.StatusOK, CompleteMultipartUploadResult{
 			Location: fmt.Sprintf("https://%s/%s/%s", r.Host, bucket, urlEncodeKey(key)),

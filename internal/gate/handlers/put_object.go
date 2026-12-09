@@ -250,6 +250,7 @@ func answerPut(w http.ResponseWriter, r *http.Request, written writeResult, plac
 	if etag, ok := place.ETag(); ok {
 		w.Header().Set("ETag", etag)
 	}
+	setSSEHeader(w.Header())
 	if ebs {
 		w.Header().Set(crc64nvmeHeader, r.Header.Get(crc64nvmeHeader))
 		w.Header().Set("X-Amz-Checksum-Type", "FULL_OBJECT")

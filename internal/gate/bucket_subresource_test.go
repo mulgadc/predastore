@@ -37,7 +37,6 @@ func TestBucketControlReadAnswersTheUnsetCode(t *testing.T) {
 		target string
 		code   string
 	}{
-		{"encryption", "/local?encryption", "ServerSideEncryptionConfigurationNotFoundError"},
 		{"lifecycle", "/local?lifecycle", "NoSuchLifecycleConfiguration"},
 		{"policy", "/local?policy", "NoSuchBucketPolicy"},
 		{"ownershipControls", "/local?ownershipControls", "OwnershipControlsNotFoundError"},
@@ -60,7 +59,7 @@ func TestBucketControlReadAnswersTheUnsetCode(t *testing.T) {
 func TestBucketControlReadWithNoUnsetCodeStaysNotImplemented(t *testing.T) {
 	for _, target := range []string{
 		"/local?acl", "/local?notification", "/local?logging",
-		"/local?accelerate", "/local?requestPayment",
+		"/local?accelerate", "/local?requestPayment", "/local?encryption",
 	} {
 		t.Run(target, func(t *testing.T) {
 			rr := serveBucketSubResource(t, http.MethodGet, target, nil)
@@ -89,6 +88,7 @@ func TestBucketControlWriteStaysNotImplemented(t *testing.T) {
 			[]byte("<OwnershipControls></OwnershipControls>")},
 		{"delete policy", http.MethodDelete, "/local?policy", nil},
 		{"delete lifecycle", http.MethodDelete, "/local?lifecycle", nil},
+		{"delete encryption", http.MethodDelete, "/local?encryption", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rr := serveBucketSubResource(t, tc.method, tc.target, tc.body)

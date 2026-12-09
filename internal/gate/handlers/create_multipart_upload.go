@@ -65,7 +65,7 @@ func CreateMultipartUpload(mc MetaClient, cache *BucketCache) http.Handler {
 		telemetry.RecordMultipartUpload(ctx, telemetry.UploadCreated)
 		slog.DebugContext(ctx, "Multipart upload created", "bucket", bucket, "key", key, "uploadID", uploadID)
 
-		w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+		setSSEHeader(w.Header())
 		if err := writeXML(w, http.StatusOK, InitiateMultipartUploadResult{
 			Bucket:   bucket,
 			Key:      key,

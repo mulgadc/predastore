@@ -62,7 +62,7 @@ func UploadPart(mc MetaClient, bc BlobClient, ring *placement.Ring, cache *Bucke
 
 		writePartHeaders(w, written)
 		w.Header().Set("ETag", partMeta.ETag)
-		w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+		setSSEHeader(w.Header())
 		w.WriteHeader(http.StatusOK)
 	})
 }

@@ -67,6 +67,7 @@ func HeadObject(mc MetaClient, ring *placement.Ring, cache *BucketCache, cfg Con
 		if etag, ok := place.ETag(); ok {
 			w.Header().Set("ETag", etag)
 		}
+		setSSEHeader(w.Header())
 		w.Header().Set("Last-Modified", lastModified(place))
 		w.WriteHeader(http.StatusOK)
 	})

@@ -112,6 +112,7 @@ func serveObject(
 		if etag, ok := place.ETag(); ok {
 			w.Header().Set("ETag", etag)
 		}
+		setSSEHeader(w.Header())
 		w.Header().Set("Last-Modified", lastModified(place))
 		if contentRange != "" {
 			w.Header().Set("Content-Range", contentRange)
