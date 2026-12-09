@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -53,7 +54,11 @@ func (p *patternReader) Read(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func benchGate(b *testing.B, store BlobClient) *Server {
+func sseBenchGate(b *testing.B, store BlobClient) *Server {
+	// The request log would be most of what is measured.
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	b.Cleanup(func() { slog.SetDefault(prev) })
 	cfg := newAuthTestConfig()
 	cfg.Blob = store
 	cfg.RS = RS{Data: 2, Parity: 1}
@@ -75,7 +80,7 @@ func signedHeader(b *testing.B, method, target string, size int64, extra http.He
 	return req.Header
 }
 
-func serve(b *testing.B, s *Server, method, target string, header http.Header, body io.Reader, size int64, want int) {
+func sseServe(b *testing.B, s *Server, method, target string, header http.Header, body io.Reader, size int64, want int) {
 	req := httptest.NewRequest(method, target, body)
 	req.ContentLength = size
 	req.Header = header.Clone()
@@ -98,13 +103,13 @@ func BenchmarkSSEPutObject(b *testing.B) {
 			header http.Header
 		}{{"none", nil}, {"AES256", http.Header{"X-Amz-Server-Side-Encryption": {"AES256"}}}} {
 			b.Run(size.name+"/"+sse.name, func(b *testing.B) {
-				s := benchGate(b, discardBlob{})
+				s := sseBenchGate(b, discardBlob{})
 				header := signedHeader(b, http.MethodPut, "/local/bench", size.n, sse.header)
 				b.SetBytes(size.n)
 				b.ReportAllocs()
 				b.ResetTimer()
 				for b.Loop() {
-					serve(b, s, http.MethodPut, "/local/bench", header, &patternReader{n: size.n}, size.n, http.StatusOK)
+					sseServe(b, s, http.MethodPut, "/local/bench", header, &patternReader{n: size.n}, size.n, http.StatusOK)
 				}
 			})
 		}
@@ -118,15 +123,15 @@ func BenchmarkSSEGetObject(b *testing.B) {
 		n    int64
 	}{{"1KiB", 1 << 10}, {"32MiB", 32 << 20}} {
 		b.Run(size.name, func(b *testing.B) {
-			s := benchGate(b, newMemBlob())
+			s := sseBenchGate(b, newMemBlob())
 			put := signedHeader(b, http.MethodPut, "/local/bench", size.n, nil)
-			serve(b, s, http.MethodPut, "/local/bench", put, &patternReader{n: size.n}, size.n, http.StatusOK)
+			sseServe(b, s, http.MethodPut, "/local/bench", put, &patternReader{n: size.n}, size.n, http.StatusOK)
 			header := signedHeader(b, http.MethodGet, "/local/bench", 0, nil)
 			b.SetBytes(size.n)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				serve(b, s, http.MethodGet, "/local/bench", header, bytes.NewReader(nil), 0, http.StatusOK)
+				sseServe(b, s, http.MethodGet, "/local/bench", header, bytes.NewReader(nil), 0, http.StatusOK)
 			}
 		})
 	}
