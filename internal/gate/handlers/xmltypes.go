@@ -262,10 +262,11 @@ type CreateBucketResult struct {
 }
 
 // LocationConstraint is the response for GetBucketLocation. The region is the
-// element's own text, not a child element, which is why this is not
-// CreateBucketConfiguration read the other way round.
+// element's own text, so a client finds it only on a root in the S3 namespace;
+// the JavaScript SDK reads a root with no namespace as us-east-1.
 type LocationConstraint struct {
 	XMLName xml.Name `xml:"LocationConstraint"`
+	Xmlns   string   `xml:"xmlns,attr,omitempty"`
 	Value   string   `xml:",chardata"`
 }
 

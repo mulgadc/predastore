@@ -31,7 +31,7 @@ func GetBucketLocation(mc MetaClient, cache *BucketCache) http.Handler {
 			constraint = ""
 		}
 
-		if err := writeXML(w, http.StatusOK, LocationConstraint{Value: constraint}); err != nil {
+		if err := writeXML(w, http.StatusOK, LocationConstraint{Xmlns: s3Namespace, Value: constraint}); err != nil {
 			slog.DebugContext(ctx, "failed to write XML response", "error", err)
 		}
 	})
