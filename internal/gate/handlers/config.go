@@ -45,9 +45,13 @@ type Config struct {
 	Epochs *EpochMinter
 
 	// shardRetryBackoff replaces the jittered wait before each retry round of
-	// a stripe read parity cannot complete, or of a one-stripe write below its
-	// floor. Nil, as production leaves it, means the default.
+	// a stripe read parity cannot complete, or of a short one-stripe write.
+	// Nil, as production leaves it, means the default.
 	shardRetryBackoff func(round int) time.Duration
+
+	// shortWriteResendTimeout replaces the deadline on the resend of a shard
+	// lost to a closed connection. Zero, as production leaves it, means the default.
+	shortWriteResendTimeout time.Duration
 
 	// NoIntentPass is set on a gate that runs no reaper. A conditional
 	// PutObject there answers 501, so it never leaves an intent that nothing
