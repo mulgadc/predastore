@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"testing"
 
 	"github.com/dgraph-io/badger/v4"
@@ -159,11 +160,19 @@ func TestTheCaptureDoesNotScaleWithTheStore(t *testing.T) {
 
 		f := NewFSM(db)
 
-		return testing.AllocsPerRun(10, func() {
-			snap, err := f.Snapshot()
-			require.NoError(t, err)
-			snap.Release()
-		})
+		// AllocsPerRun counts every goroutine, so a raft node left by another
+		// test or a badger worker can add to one sample. Nothing removes
+		// allocations, so the fewest across samples is the capture's own count.
+		fewest := math.Inf(1)
+		for range 5 {
+			fewest = min(fewest, testing.AllocsPerRun(10, func() {
+				snap, err := f.Snapshot()
+				require.NoError(t, err)
+				snap.Release()
+			}))
+		}
+
+		return fewest
 	}
 
 	small, large := measure(16), measure(4000)
