@@ -161,6 +161,8 @@ func TestDeleteObjectsReportsPerKeyFailure(t *testing.T) {
 	require.Len(t, result.Errors, 1)
 	assert.Equal(t, "corrupt.txt", result.Errors[0].Key)
 	assert.Equal(t, string(model.ErrInternalError), result.Errors[0].Code)
+	assert.Empty(t, result.Errors[0].VersionId, "an entry that named no version gets none")
+	assert.Empty(t, result.Deleted[0].VersionId, "an unversioned delete names no version")
 	assert.False(t, f.exists(t, "good.txt"))
 }
 

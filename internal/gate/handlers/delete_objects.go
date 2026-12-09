@@ -101,7 +101,7 @@ func DeleteObjects(mc MetaClient, bc BlobClient, cache *BucketCache, cfg Config)
 			// that is already gone gives it nothing to do about the answer.
 			if outcomes[i].err != nil && !errors.Is(outcomes[i].err, model.ErrNoSuchKeyError) {
 				code, message := deleteFailure(outcomes[i].err)
-				result.Errors = append(result.Errors, DeleteError{Key: key, Code: code, Message: message})
+				result.Errors = append(result.Errors, DeleteError{Key: key, VersionId: object.VersionId, Code: code, Message: message})
 				continue
 			}
 			if request.Quiet {
@@ -116,6 +116,11 @@ func DeleteObjects(mc MetaClient, bc BlobClient, cache *BucketCache, cfg Config)
 				deleted.DeleteMarkerVersionId = outcomes[i].versionID
 			} else {
 				deleted.VersionId = outcomes[i].versionID
+			}
+			// A named version is echoed, as S3 does, also for a marker or a
+			// version that was already gone, so a client can match each entry.
+			if object.VersionId != "" {
+				deleted.VersionId = object.VersionId
 			}
 			result.Deleted = append(result.Deleted, deleted)
 		}

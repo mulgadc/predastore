@@ -539,3 +539,77 @@ func TestUnversionedObjectHashIsUnchanged(t *testing.T) {
 	assert.NotEqual(t, got, model.VersionHash("bucket", "key", "v1"))
 	assert.Equal(t, got, versionObjectHash("bucket", "key", nullVersionID))
 }
+
+// batchDeleteVersions sends one DeleteObjects naming key/version pairs, with
+// the given authorizer, and decodes the answer.
+func (f handlerFixture) batchDeleteVersions(t *testing.T, bucket string, authorize ObjectAuthorizer, pairs ...[2]string) DeleteResult {
+	t.Helper()
+	var body strings.Builder
+	body.WriteString("<Delete>")
+	for _, p := range pairs {
+		body.WriteString("<Object><Key>" + p[0] + "</Key><VersionId>" + p[1] + "</VersionId></Object>")
+	}
+	body.WriteString("</Delete>")
+
+	req := httptest.NewRequest(http.MethodPost, "/"+bucket+"?delete", strings.NewReader(body.String())).
+		WithContext(WithObjectAuthorizer(WithBucket(context.Background(), model.Bucket{Name: bucket}), authorize))
+	rr := httptest.NewRecorder()
+	DeleteObjects(f.mc, f.bc, f.cache, f.cfg).ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	var result DeleteResult
+	require.NoError(t, xml.Unmarshal(rr.Body.Bytes(), &result), rr.Body.String())
+	return result
+}
+
+// A client that names several versions of one key matches each answer by its
+// version, so every entry echoes the version it was asked about: a delete
+// marker, a version, and one that was never there.
+func TestBatchDeleteEchoesEachNamedVersion(t *testing.T) {
+	f := newHandlerFixture("bucket")
+	require.Equal(t, http.StatusOK, f.putVersioning(t, "bucket", "Enabled").Code)
+	require.Equal(t, http.StatusOK, f.put("bucket", "a.txt", []byte("one")).Code)
+	require.Equal(t, http.StatusNoContent, f.del("bucket", "a.txt", "").Code)
+
+	listed := f.listVersions(t, "bucket")
+	require.Len(t, listed.Versions, 1)
+	require.Len(t, listed.DeleteMarkers, 1)
+	version, marker := listed.Versions[0].VersionId, listed.DeleteMarkers[0].VersionId
+	const missing = "ZZZZZZZZZZZZZZZZZZZZZZZZ"
+
+	result := f.batchDeleteVersions(t, "bucket", func(string, string) bool { return true },
+		[2]string{"a.txt", marker}, [2]string{"a.txt", version}, [2]string{"a.txt", missing})
+
+	require.Empty(t, result.Errors)
+	byVersion := map[string]DeletedObject{}
+	for _, d := range result.Deleted {
+		byVersion[d.VersionId] = d
+	}
+	require.Len(t, byVersion, 3, "each entry names its own version: %+v", result.Deleted)
+	assert.True(t, byVersion[marker].DeleteMarker)
+	assert.Equal(t, marker, byVersion[marker].DeleteMarkerVersionId)
+	assert.False(t, byVersion[version].DeleteMarker)
+	assert.Contains(t, byVersion, missing)
+}
+
+// Two refused versions of one key are two errors a client can tell apart.
+func TestBatchDeleteErrorsNameTheirVersion(t *testing.T) {
+	f := newHandlerFixture("bucket")
+	require.Equal(t, http.StatusOK, f.putVersioning(t, "bucket", "Enabled").Code)
+	require.Equal(t, http.StatusOK, f.put("bucket", "a.txt", []byte("one")).Code)
+	require.Equal(t, http.StatusOK, f.put("bucket", "a.txt", []byte("two")).Code)
+
+	listed := f.listVersions(t, "bucket")
+	require.Len(t, listed.Versions, 2)
+	refuseVersions := func(action, _ string) bool { return action != "s3:DeleteObjectVersion" }
+
+	result := f.batchDeleteVersions(t, "bucket", refuseVersions,
+		[2]string{"a.txt", listed.Versions[0].VersionId}, [2]string{"a.txt", listed.Versions[1].VersionId})
+
+	assert.Empty(t, result.Deleted)
+	require.Len(t, result.Errors, 2)
+	assert.ElementsMatch(t,
+		[]string{listed.Versions[0].VersionId, listed.Versions[1].VersionId},
+		[]string{result.Errors[0].VersionId, result.Errors[1].VersionId})
+	assert.Len(t, f.listVersions(t, "bucket").Versions, 2, "a refused version is kept")
+}
