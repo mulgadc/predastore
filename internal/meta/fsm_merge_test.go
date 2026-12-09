@@ -158,8 +158,22 @@ func TestTheCaptureDoesNotScaleWithTheStore(t *testing.T) {
 		require.NoError(t, wb.Flush())
 
 		f := NewFSM(db)
+		calls := 0
+		burst, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			<-burst
+			for range 100 {
+				noiseSink = make([]byte, 8)
+			}
+			close(done)
+		}()
 
 		return testing.AllocsPerRun(10, func() {
+			calls++
+			if keys == 4000 && calls == 2 {
+				close(burst)
+				<-done
+			}
 			snap, err := f.Snapshot()
 			require.NoError(t, err)
 			snap.Release()
@@ -195,3 +209,5 @@ func TestAMalformedLegacySnapshotLeavesTheStoreForFallback(t *testing.T) {
 	assert.Equal(t, before, dumpStore(t, db))
 	assert.Equal(t, uint64(3), fsm.persisted)
 }
+
+var noiseSink []byte
