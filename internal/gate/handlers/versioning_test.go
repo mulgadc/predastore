@@ -688,6 +688,9 @@ func TestBatchDeleteFindsAVersionAFollowerMissed(t *testing.T) {
 	remaining := f.listVersions(t, "bucket").Versions
 	require.Len(t, remaining, 1, "the version is gone, not only reported gone")
 	assert.NotEqual(t, older, remaining[0].VersionId)
+	current := f.list(t, "bucket").Contents
+	require.NotNil(t, current, "the surviving version must stay listed")
+	assert.Len(t, *current, 1)
 }
 
 // When no leader can confirm the miss, the entry fails rather than claiming

@@ -116,7 +116,11 @@ func deleteNamedVersion(
 
 	named := func(rec VersionRecord) bool { return rec.VersionID == versionID }
 	index := slices.IndexFunc(versions, named)
+	// The follower that missed the target can miss its successors too, so the
+	// reconciliation then reads from the leader as well.
+	versionsOf := keyVersions
 	if index < 0 && confirmMiss {
+		versionsOf = leaderKeyVersions
 		if versions, err = leaderKeyVersions(ctx, mc, bucket, key); err != nil {
 			return deleteOutcome{}, model.NewS3Error(model.ErrInternalError, err.Error(), 500)
 		}
@@ -144,7 +148,7 @@ func deleteNamedVersion(
 		}
 	}
 
-	if err := reconcileCurrent(ctx, mc, bucket, key, versionID); err != nil {
+	if err := reconcileCurrent(ctx, mc, bucket, key, versionID, versionsOf); err != nil {
 		return deleteOutcome{}, err
 	}
 
@@ -164,8 +168,11 @@ func deleteNamedVersion(
 // any replica that still holds the key, so one that has not applied the delete
 // yet returns the version just destroyed. Hence deleted — whatever a replica
 // says, the version this call removed is never a candidate for promotion.
-func reconcileCurrent(ctx context.Context, mc MetaClient, bucket, key, deleted string) error {
-	found, err := keyVersions(ctx, mc, bucket, key)
+func reconcileCurrent(
+	ctx context.Context, mc MetaClient, bucket, key, deleted string,
+	versionsOf func(context.Context, MetaClient, string, string) ([]VersionRecord, error),
+) error {
+	found, err := versionsOf(ctx, mc, bucket, key)
 	if err != nil {
 		return model.NewS3Error(model.ErrInternalError, err.Error(), 500)
 	}
