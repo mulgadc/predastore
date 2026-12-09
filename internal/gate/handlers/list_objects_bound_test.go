@@ -87,6 +87,10 @@ func (m *fsmMeta) Scan(ctx context.Context, prefix string, limit int) ([]meta.It
 	return m.ScanFrom(ctx, prefix, "", limit)
 }
 
+func (m *fsmMeta) LeaderScanFrom(ctx context.Context, prefix, after string, limit int) ([]meta.Item, error) {
+	return m.ScanFrom(ctx, prefix, after, limit)
+}
+
 // ScanFrom stops at limit as the replica's scan handler does.
 func (m *fsmMeta) ScanFrom(_ context.Context, prefix, after string, limit int) ([]meta.Item, error) {
 	errLimit := errors.New("limit")
@@ -337,6 +341,10 @@ var errScanFailed = errors.New("scan failed")
 func (failingMeta) Scan(context.Context, string, int) ([]meta.Item, error) { return nil, errScanFailed }
 
 func (failingMeta) ScanFrom(context.Context, string, string, int) ([]meta.Item, error) {
+	return nil, errScanFailed
+}
+
+func (failingMeta) LeaderScanFrom(context.Context, string, string, int) ([]meta.Item, error) {
 	return nil, errScanFailed
 }
 

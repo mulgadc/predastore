@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/predastore/internal/gate/model"
+	"github.com/mulgadc/predastore/internal/meta"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -538,4 +540,191 @@ func TestUnversionedObjectHashIsUnchanged(t *testing.T) {
 	// A version is a different shard set, never the same one under a new name.
 	assert.NotEqual(t, got, model.VersionHash("bucket", "key", "v1"))
 	assert.Equal(t, got, versionObjectHash("bucket", "key", nullVersionID))
+}
+
+// batchDeleteVersions sends one DeleteObjects naming key/version pairs, with
+// the given authorizer, and decodes the answer.
+func (f handlerFixture) batchDeleteVersions(t *testing.T, bucket string, authorize ObjectAuthorizer, pairs ...[2]string) (DeleteResult, string) {
+	t.Helper()
+	return f.batchDeleteVersionsVia(t, f.mc, bucket, authorize, pairs...)
+}
+
+func (f handlerFixture) batchDeleteVersionsVia(t *testing.T, mc MetaClient, bucket string, authorize ObjectAuthorizer, pairs ...[2]string) (DeleteResult, string) {
+	t.Helper()
+	var body strings.Builder
+	body.WriteString("<Delete>")
+	for _, p := range pairs {
+		body.WriteString("<Object><Key>" + p[0] + "</Key><VersionId>" + p[1] + "</VersionId></Object>")
+	}
+	body.WriteString("</Delete>")
+
+	req := httptest.NewRequest(http.MethodPost, "/"+bucket+"?delete", strings.NewReader(body.String())).
+		WithContext(WithObjectAuthorizer(WithBucket(context.Background(), model.Bucket{Name: bucket}), authorize))
+	rr := httptest.NewRecorder()
+	DeleteObjects(mc, f.bc, f.cache, f.cfg).ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	var result DeleteResult
+	require.NoError(t, xml.Unmarshal(rr.Body.Bytes(), &result), rr.Body.String())
+	return result, rr.Body.String()
+}
+
+// A client that names several versions of one key matches each answer by its
+// version, so every entry echoes the version it was asked about: a delete
+// marker, a version, and one that was never there.
+func TestBatchDeleteEchoesEachNamedVersion(t *testing.T) {
+	f := newHandlerFixture("bucket")
+	require.Equal(t, http.StatusOK, f.putVersioning(t, "bucket", "Enabled").Code)
+	require.Equal(t, http.StatusOK, f.put("bucket", "a.txt", []byte("one")).Code)
+	require.Equal(t, http.StatusNoContent, f.del("bucket", "a.txt", "").Code)
+
+	listed := f.listVersions(t, "bucket")
+	require.Len(t, listed.Versions, 1)
+	require.Len(t, listed.DeleteMarkers, 1)
+	version, marker := listed.Versions[0].VersionId, listed.DeleteMarkers[0].VersionId
+	missing, err := mintVersionID()
+	require.NoError(t, err)
+
+	result, body := f.batchDeleteVersions(t, "bucket", func(string, string) bool { return true },
+		[2]string{"a.txt", marker}, [2]string{"a.txt", version}, [2]string{"a.txt", missing})
+
+	require.Empty(t, result.Errors)
+	// The element name is what an S3 client reads, so it is checked as sent.
+	assert.Contains(t, body, "<Deleted><Key>a.txt</Key><VersionId>"+missing+"</VersionId></Deleted>")
+	assert.Contains(t, body, "<Key>a.txt</Key><VersionId>"+marker+"</VersionId><DeleteMarker>true</DeleteMarker>")
+	byVersion := map[string]DeletedObject{}
+	for _, d := range result.Deleted {
+		byVersion[d.VersionId] = d
+	}
+	require.Len(t, byVersion, 3, "each entry names its own version: %+v", result.Deleted)
+	assert.True(t, byVersion[marker].DeleteMarker)
+	assert.Equal(t, marker, byVersion[marker].DeleteMarkerVersionId)
+	assert.False(t, byVersion[version].DeleteMarker)
+	assert.Contains(t, byVersion, missing)
+}
+
+// Two refused versions of one key are two errors a client can tell apart.
+func TestBatchDeleteErrorsNameTheirVersion(t *testing.T) {
+	f := newHandlerFixture("bucket")
+	require.Equal(t, http.StatusOK, f.putVersioning(t, "bucket", "Enabled").Code)
+	require.Equal(t, http.StatusOK, f.put("bucket", "a.txt", []byte("one")).Code)
+	require.Equal(t, http.StatusOK, f.put("bucket", "a.txt", []byte("two")).Code)
+
+	listed := f.listVersions(t, "bucket")
+	require.Len(t, listed.Versions, 2)
+	refuseVersions := func(action, _ string) bool { return action != "s3:DeleteObjectVersion" }
+
+	result, body := f.batchDeleteVersions(t, "bucket", refuseVersions,
+		[2]string{"a.txt", listed.Versions[0].VersionId}, [2]string{"a.txt", listed.Versions[1].VersionId})
+
+	assert.Contains(t, body, "<Key>a.txt</Key><VersionId>"+listed.Versions[0].VersionId+"</VersionId><Code>AccessDenied</Code>")
+
+	assert.Empty(t, result.Deleted)
+	require.Len(t, result.Errors, 2)
+	assert.ElementsMatch(t,
+		[]string{listed.Versions[0].VersionId, listed.Versions[1].VersionId},
+		[]string{result.Errors[0].VersionId, result.Errors[1].VersionId})
+	assert.Len(t, f.listVersions(t, "bucket").Versions, 2, "a refused version is kept")
+}
+
+// As on S3, a version ID this gate could not have minted is a NoSuchVersion
+// entry that names it, whatever its length, and the other entries still run.
+func TestBatchDeleteAnswersAMalformedVersionNoSuchVersion(t *testing.T) {
+	f := newHandlerFixture("bucket")
+	require.Equal(t, http.StatusOK, f.putVersioning(t, "bucket", "Enabled").Code)
+	require.Equal(t, http.StatusOK, f.put("bucket", "a.txt", []byte("one")).Code)
+	version := f.listVersions(t, "bucket").Versions[0].VersionId
+	long := strings.Repeat("v", 1025)
+
+	result, body := f.batchDeleteVersions(t, "bucket", func(string, string) bool { return true },
+		[2]string{"a.txt", "abc"}, [2]string{"a.txt", long}, [2]string{"a.txt", version})
+
+	require.Len(t, result.Errors, 2)
+	assert.Contains(t, body, "<Error><Key>a.txt</Key><VersionId>abc</VersionId><Code>NoSuchVersion</Code>")
+	assert.Contains(t, body, "<Error><Key>a.txt</Key><VersionId>"+long+"</VersionId><Code>NoSuchVersion</Code>")
+	require.Len(t, result.Deleted, 1)
+	assert.Equal(t, version, result.Deleted[0].VersionId)
+	assert.Empty(t, f.listVersions(t, "bucket").Versions)
+}
+
+// staleVersionsMeta scans as a follower that has yet to apply any version row.
+// Its leader sees every row, or fails with leaderErr when that is set.
+type staleVersionsMeta struct {
+	*fakeMeta
+
+	leaderErr error
+}
+
+func (m staleVersionsMeta) Scan(ctx context.Context, prefix string, limit int) ([]meta.Item, error) {
+	if strings.HasPrefix(prefix, tablePrefix(model.TableObjectVersions)) {
+		return nil, nil
+	}
+	return m.fakeMeta.Scan(ctx, prefix, limit)
+}
+
+func (m staleVersionsMeta) LeaderScanFrom(ctx context.Context, prefix, after string, limit int) ([]meta.Item, error) {
+	if m.leaderErr != nil {
+		return nil, m.leaderErr
+	}
+	return m.fakeMeta.LeaderScanFrom(ctx, prefix, after, limit)
+}
+
+// A follower that missed a version must not turn its delete into a no-op that
+// is reported as done: the leader finds the version and it is deleted.
+func TestBatchDeleteFindsAVersionAFollowerMissed(t *testing.T) {
+	f := newHandlerFixture("bucket")
+	require.Equal(t, http.StatusOK, f.putVersioning(t, "bucket", "Enabled").Code)
+	require.Equal(t, http.StatusOK, f.put("bucket", "a.txt", []byte("one")).Code)
+	require.Equal(t, http.StatusOK, f.put("bucket", "a.txt", []byte("two")).Code)
+	listed := f.listVersions(t, "bucket")
+	require.Len(t, listed.Versions, 2)
+	older := listed.Versions[1].VersionId
+
+	result, _ := f.batchDeleteVersionsVia(t, staleVersionsMeta{fakeMeta: f.mc}, "bucket",
+		func(string, string) bool { return true }, [2]string{"a.txt", older})
+
+	require.Empty(t, result.Errors)
+	require.Len(t, result.Deleted, 1)
+	remaining := f.listVersions(t, "bucket").Versions
+	require.Len(t, remaining, 1, "the version is gone, not only reported gone")
+	assert.NotEqual(t, older, remaining[0].VersionId)
+	current := f.list(t, "bucket").Contents
+	require.NotNil(t, current, "the surviving version must stay listed")
+	assert.Len(t, *current, 1)
+}
+
+// When no leader can confirm the miss, the entry fails rather than claiming
+// a delete that may not have happened.
+func TestBatchDeleteFailsAMissNoLeaderConfirms(t *testing.T) {
+	f := newHandlerFixture("bucket")
+	require.Equal(t, http.StatusOK, f.putVersioning(t, "bucket", "Enabled").Code)
+	require.Equal(t, http.StatusOK, f.put("bucket", "a.txt", []byte("one")).Code)
+	version := f.listVersions(t, "bucket").Versions[0].VersionId
+	stale := staleVersionsMeta{fakeMeta: f.mc, leaderErr: errors.New("no leader")}
+
+	result, _ := f.batchDeleteVersionsVia(t, stale, "bucket",
+		func(string, string) bool { return true }, [2]string{"a.txt", version})
+
+	assert.Empty(t, result.Deleted)
+	require.Len(t, result.Errors, 1)
+	assert.Equal(t, "InternalError", result.Errors[0].Code)
+	assert.Equal(t, version, result.Errors[0].VersionId)
+	assert.Len(t, f.listVersions(t, "bucket").Versions, 1)
+}
+
+// A single delete keeps its answer for a missing version: 404, with no leader
+// read, so a follower miss while no leader answers is still a 404.
+func TestDeleteObjectNamingAMissedVersionKeepsItsAnswer(t *testing.T) {
+	f := newHandlerFixture("bucket")
+	require.Equal(t, http.StatusOK, f.putVersioning(t, "bucket", "Enabled").Code)
+	require.Equal(t, http.StatusOK, f.put("bucket", "a.txt", []byte("one")).Code)
+	version := f.listVersions(t, "bucket").Versions[0].VersionId
+	stale := staleVersionsMeta{fakeMeta: f.mc, leaderErr: errors.New("no leader")}
+
+	req := httptest.NewRequest(http.MethodDelete, "/bucket/a.txt?versionId="+version, nil).
+		WithContext(objectCtx("bucket", "a.txt"))
+	rr := httptest.NewRecorder()
+	DeleteObject(stale, f.bc, f.cache, f.cfg).ServeHTTP(rr, req)
+
+	assert.Equal(t, http.StatusNotFound, rr.Code, rr.Body.String())
 }

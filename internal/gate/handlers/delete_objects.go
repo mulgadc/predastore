@@ -101,7 +101,7 @@ func DeleteObjects(mc MetaClient, bc BlobClient, cache *BucketCache, cfg Config)
 			// that is already gone gives it nothing to do about the answer.
 			if outcomes[i].err != nil && !errors.Is(outcomes[i].err, model.ErrNoSuchKeyError) {
 				code, message := deleteFailure(outcomes[i].err)
-				result.Errors = append(result.Errors, DeleteError{Key: key, Code: code, Message: message})
+				result.Errors = append(result.Errors, DeleteError{Key: key, VersionId: object.VersionId, Code: code, Message: message})
 				continue
 			}
 			if request.Quiet {
@@ -116,6 +116,11 @@ func DeleteObjects(mc MetaClient, bc BlobClient, cache *BucketCache, cfg Config)
 				deleted.DeleteMarkerVersionId = outcomes[i].versionID
 			} else {
 				deleted.VersionId = outcomes[i].versionID
+			}
+			// A named version is echoed, as S3 does, also for a marker or a
+			// version that was already gone, so a client can match each entry.
+			if object.VersionId != "" {
+				deleted.VersionId = object.VersionId
 			}
 			result.Deleted = append(result.Deleted, deleted)
 		}
@@ -175,7 +180,14 @@ func deleteBatch(
 						outcomes[i] = batchOutcome{err: model.ErrAccessDeniedError}
 						continue
 					}
-					outcome, err := deleteObjectVersion(ctx, mc, bc, cache, cfg, bucket, objects[i].Key, objects[i].VersionId)
+					// As on S3, an ID this gate could not have minted is an
+					// error entry, while a well-formed one that is gone is deleted.
+					if v := objects[i].VersionId; v != "" && v != nullVersionID && !wellFormedVersionID(v) {
+						outcomes[i] = batchOutcome{err: model.NewS3Error(model.ErrNoSuchVersion,
+							"The specified version does not exist.", http.StatusNotFound)}
+						continue
+					}
+					outcome, err := deleteObjectVersion(ctx, mc, bc, cache, cfg, bucket, objects[i].Key, objects[i].VersionId, true)
 					outcomes[i] = batchOutcome{deleteOutcome: outcome, err: err}
 				}
 			}

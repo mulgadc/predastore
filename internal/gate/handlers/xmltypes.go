@@ -240,9 +240,10 @@ type DeletedObject struct {
 }
 
 type DeleteError struct {
-	Key     string `xml:"Key"`
-	Code    string `xml:"Code"`
-	Message string `xml:"Message"`
+	Key       string `xml:"Key"`
+	VersionId string `xml:"VersionId,omitempty"`
+	Code      string `xml:"Code"`
+	Message   string `xml:"Message"`
 }
 
 // CreateBucketConfiguration is the request body for CreateBucket. Tags are the

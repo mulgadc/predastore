@@ -29,6 +29,9 @@ type MetaClient interface {
 	Scan(ctx context.Context, prefix string, limit int) ([]meta.Item, error)
 	// ScanFrom is Scan starting strictly after the stored key after.
 	ScanFrom(ctx context.Context, prefix, after string, limit int) ([]meta.Item, error)
+	// LeaderScanFrom is ScanFrom answered only by a leader that has applied
+	// everything committed, so a row a follower has yet to apply is not missed.
+	LeaderScanFrom(ctx context.Context, prefix, after string, limit int) ([]meta.Item, error)
 	// Txn applies writes only if every check holds, sent at most once.
 	Txn(ctx context.Context, checks []meta.TxnCheck, writes []meta.TxnWrite) (meta.TxnOutcome, []meta.TxnValue, error)
 }
@@ -121,6 +124,22 @@ func metaScan(ctx context.Context, mc MetaClient, table, prefix string, limit in
 		return nil, errNoMetaClient
 	}
 	items, err := mc.Scan(ctx, TableKey(table, prefix), limit)
+	if err != nil {
+		return nil, err
+	}
+	for i := range items {
+		items[i].Key = strings.TrimPrefix(items[i].Key, tablePrefix(table))
+	}
+	return items, nil
+}
+
+// metaLeaderScan is metaScan answered by a leader, for a caller that cannot
+// act on a scan that omits a row a follower has yet to apply.
+func metaLeaderScan(ctx context.Context, mc MetaClient, table, prefix string, limit int) ([]meta.Item, error) {
+	if mc == nil {
+		return nil, errNoMetaClient
+	}
+	items, err := mc.LeaderScanFrom(ctx, TableKey(table, prefix), "", limit)
 	if err != nil {
 		return nil, err
 	}
