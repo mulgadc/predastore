@@ -87,12 +87,24 @@ type failReader struct{}
 
 func (failReader) Read([]byte) (int, error) { return 0, errors.New("injected stop during restore") }
 
-// recordingFSM keeps the answer to every command entry the FSM was given.
+// recordingFSM keeps the answer to every command entry the FSM was given,
+// and the applied index each restore left.
 type recordingFSM struct {
 	*FSM
 
-	mu   sync.Mutex
-	seen map[uint64]any
+	mu       sync.Mutex
+	seen     map[uint64]any
+	restored []uint64
+}
+
+// Restore records persisted on the goroutine that restores, because raft's
+// FSM goroutine can write persisted after NewRaft returns.
+func (r *recordingFSM) Restore(rc io.ReadCloser) error {
+	err := r.FSM.Restore(rc)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.restored = append(r.restored, r.persisted)
+	return err
 }
 
 func (r *recordingFSM) ApplyBatch(logs []*raft.Log) []any {
@@ -111,6 +123,12 @@ func (r *recordingFSM) answers() map[uint64]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.seen
+}
+
+func (r *recordingFSM) restores() []uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.restored
 }
 
 var (
@@ -166,7 +184,7 @@ func TestStartup_AnInterruptedSnapshotRestoreRecoversOnTheNextStart(t *testing.T
 	rec := &recordingFSM{FSM: fsm, seen: map[uint64]any{}}
 	r, err := disk.start(t, rec)
 	require.NoError(t, err)
-	assert.Equal(t, uint64(n), fsm.persisted, "startup restored the whole snapshot")
+	assert.Equal(t, []uint64{n}, rec.restores(), "startup restored the whole snapshot once")
 	require.Eventually(t, func() bool { return r.State() == raft.Leader }, 5*time.Second, 10*time.Millisecond)
 	require.NoError(t, r.Barrier(5*time.Second).Error())
 
