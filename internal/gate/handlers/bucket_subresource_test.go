@@ -185,6 +185,30 @@ func TestGetBucketLocationIsEmptyForUsEast1(t *testing.T) {
 	assert.Empty(t, got.Value)
 }
 
+// TestGetBucketLocationDeclaresTheS3Namespace checks the root element against
+// the AWS sample response. The JavaScript SDK reads a root with no namespace as
+// a null constraint, which is us-east-1 for every bucket.
+func TestGetBucketLocationDeclaresTheS3Namespace(t *testing.T) {
+	t.Parallel()
+
+	for _, region := range []string{"ap-southeast-2", "us-east-1"} {
+		t.Run(region, func(t *testing.T) {
+			t.Parallel()
+
+			cache := NewBucketCache([]BucketConfig{{Name: testBucket, Region: region}})
+			w := httptest.NewRecorder()
+			GetBucketLocation(newFakeMeta(), cache).ServeHTTP(w,
+				subResourceRequest(http.MethodGet, "/"+testBucket+"?location", ""))
+
+			require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+
+			var got LocationConstraint
+			require.NoError(t, xml.NewDecoder(w.Body).Decode(&got))
+			assert.Equal(t, "http://s3.amazonaws.com/doc/2006-03-01/", got.XMLName.Space)
+		})
+	}
+}
+
 // refusedBucketWrites is written out rather than read from the handler's own
 // list, so dropping an entry from that list fails here instead of quietly
 // removing its case and leaving the sub-resource answering as CreateBucket.
