@@ -342,9 +342,9 @@ A restore that fails before a write can have reached the store returns an error 
 
 ## Client behaviour
 
-Reads try the cached leader first, then every replica, and only report not-found once every replica has answered not-found — a replica that has not applied the key yet must not be mistaken for absence. A follower read may be stale.
+`Get` tries the cached leader first, then every replica, and returns the first value a replica gives. It reports not-found only after each replica has answered or failed and at least one answered not-found, so a replica that has not applied the key yet is not mistaken for absence. A follower read may be stale. `LeaderGet` is answered only by the leader, and the leader's not-found is final.
 
-Thus a read that ends in not-found waits for each replica, also a replica that does not answer. The gate reads a bucket's versioning status on the object paths with `LeaderGet`, where the leader's not-found is final. A bucket that was never versioned has no row, and a `Get` of that row would wait for a silent replica each time the gate's cached status expires.
+Thus a read that ends in not-found waits for each replica, also a replica that does not answer. The gate reads a bucket's versioning status on the object paths with `LeaderGet` for this reason. A bucket that was never versioned has no row, and a `Get` of that row would wait for a silent replica each time the gate's cached status expires.
 
 Writes go through the leader. A replica that cannot commit answers `not-leader` with the leader's advertise address when it knows one, and the client goes straight there; otherwise it rotates to the next replica after a short pause while an election settles. Attempts are bounded at `MaxRetries × len(replicas)` (default 3 per replica). A 10s per-attempt timeout is layered on the caller's context as a fallback; the caller's own cancellation still wins.
 
