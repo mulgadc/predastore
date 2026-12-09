@@ -114,9 +114,26 @@ func TestRefusedEncryptionWritesStoreNothing(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, copied.Code, "body: %s", copied.Body.String())
 	assert.Equal(t, http.StatusNotFound, g.do(http.MethodHead, "/local/copied", nil, nil).Code)
 
-	kms := http.Header{"X-Amz-Server-Side-Encryption": {"aws:kms"}}
-	created := g.do(http.MethodPost, "/local/multi?uploads", nil, kms)
-	require.Equal(t, http.StatusNotImplemented, created.Code, "body: %s", created.Body.String())
+	sourceHeader := http.Header{"X-Amz-Copy-Source": {"/local/source"}}
+	for k, v := range sseCHeaders() {
+		sourceHeader["X-Amz-Copy-Source-"+k[len("X-Amz-"):]] = v
+	}
+	copied = g.do(http.MethodPut, "/local/copied-source-ssec", nil, sourceHeader)
+	require.Equal(t, http.StatusBadRequest, copied.Code, "body: %s", copied.Body.String())
+	assert.Equal(t, http.StatusNotFound, g.do(http.MethodHead, "/local/copied-source-ssec", nil, nil).Code)
+
+	repeated := http.Header{"X-Amz-Server-Side-Encryption": {"AES256", "aws:kms"}}
+	put := g.do(http.MethodPut, "/local/repeated", []byte("hello"), repeated)
+	require.Equal(t, http.StatusBadRequest, put.Code, "body: %s", put.Body.String())
+	assert.Equal(t, http.StatusNotFound, g.do(http.MethodHead, "/local/repeated", nil, nil).Code)
+
+	for _, tc := range []struct {
+		header http.Header
+		status int
+	}{{http.Header{"X-Amz-Server-Side-Encryption": {"aws:kms"}}, http.StatusNotImplemented}, {sseCHeaders(), http.StatusForbidden}} {
+		created := g.do(http.MethodPost, "/local/multi?uploads", nil, tc.header)
+		require.Equal(t, tc.status, created.Code, "body: %s", created.Body.String())
+	}
 
 	uploads := g.do(http.MethodGet, "/local?uploads", nil, nil)
 	require.Equal(t, http.StatusOK, uploads.Code, "body: %s", uploads.Body.String())

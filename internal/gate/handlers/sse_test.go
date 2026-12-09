@@ -34,7 +34,8 @@ func TestCheckSSEAnswersAsS3(t *testing.T) {
 		name     string
 		op       string
 		header   map[string]string
-		status   int // 0 means the request passes
+		multi    []string // values of a repeated x-amz-server-side-encryption
+		status   int      // 0 means the request passes
 		code     string
 		message  string
 		argName  string
@@ -55,6 +56,8 @@ func TestCheckSSEAnswersAsS3(t *testing.T) {
 			status: http.StatusBadRequest, code: "InvalidArgument", message: unsupported, argName: "x-amz-server-side-encryption", argValue: "bogus"},
 		{name: "put, lower-case aes256", op: "PutObject", header: map[string]string{"x-amz-server-side-encryption": "aes256"},
 			status: http.StatusBadRequest, code: "InvalidArgument", message: unsupported, argName: "x-amz-server-side-encryption", argValue: "aes256"},
+		{name: "put, AES256 then aws:kms", op: "PutObject", multi: []string{"AES256", "aws:kms"},
+			status: http.StatusBadRequest, code: "InvalidArgument", message: unsupported, argName: "x-amz-server-side-encryption", argValue: "AES256,aws:kms"},
 		{name: "create multipart, unknown algorithm", op: "CreateMultipartUpload", header: map[string]string{"x-amz-server-side-encryption": "bogus"},
 			status: http.StatusBadRequest, code: "InvalidArgument", message: unsupported, argName: "x-amz-server-side-encryption", argValue: "bogus"},
 		{name: "put, AES256 and kms key id", op: "PutObject", header: map[string]string{"x-amz-server-side-encryption": "AES256", "x-amz-server-side-encryption-aws-kms-key-id": kmsKey},
@@ -94,6 +97,9 @@ func TestCheckSSEAnswersAsS3(t *testing.T) {
 			r = r.WithContext(WithObject(r.Context(), model.Object{Bucket: model.Bucket{Name: "b"}, Key: "k"}))
 			for k, v := range tc.header {
 				r.Header.Set(k, v)
+			}
+			for _, v := range tc.multi {
+				r.Header.Add("X-Amz-Server-Side-Encryption", v)
 			}
 
 			served := false

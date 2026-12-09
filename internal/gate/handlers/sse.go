@@ -3,6 +3,7 @@ package handlers
 import (
 	"fmt"
 	"net/http"
+	"strings"
 )
 
 // sseHeader names the encryption an object has at rest. Every fragment is
@@ -105,7 +106,9 @@ func checkSSE(op string, r *http.Request) *sseRefusal {
 // checkAlgorithm validates the encryption a write asks for. AES256 is what
 // every object gets; the KMS modes need a KMS, which the platform lacks.
 func checkAlgorithm(h http.Header) *sseRefusal {
-	v := h.Get(sseHeader)
+	// A repeated header is one value with the parts joined, as HTTP defines it,
+	// so a second algorithm cannot hide behind an accepted first one.
+	v := strings.Join(h.Values(sseHeader), ",")
 	switch v {
 	case "", "AES256":
 	case "aws:kms", "aws:kms:dsse":
