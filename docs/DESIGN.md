@@ -344,9 +344,11 @@ A restore that fails before a write can have reached the store returns an error 
 
 Reads try the cached leader first, then every replica, and only report not-found once every replica has answered not-found — a replica that has not applied the key yet must not be mistaken for absence. A follower read may be stale.
 
+Thus a read that ends in not-found waits for each replica, also a replica that does not answer. The gate reads a bucket's versioning status on the object paths with `LeaderGet`, where the leader's not-found is final. A bucket that was never versioned has no row, and a `Get` of that row would wait for a silent replica each time the gate's cached status expires.
+
 Writes go through the leader. A replica that cannot commit answers `not-leader` with the leader's advertise address when it knows one, and the client goes straight there; otherwise it rotates to the next replica after a short pause while an election settles. Attempts are bounded at `MaxRetries × len(replicas)` (default 3 per replica). A 10s per-attempt timeout is layered on the caller's context as a fallback; the caller's own cancellation still wins.
 
-A replica that fails an attempt is ordered last for 30s, so one unresponsive replica costs a deadline once rather than once per operation. This orders replicas and never removes one: reads consult every replica before giving up and writes rotate through all of them, so a stale mark changes how long an answer takes and not which answers are reachable. A replica whose process is stopped but whose transport is still up is the case it exists for — the stream opens, nothing comes back, and only the deadline tells the two apart. The mark clears on the replica's next success, and a caller cancelling its own request marks nobody.
+A replica that fails an attempt is ordered last for 30s, so one unresponsive replica costs a deadline once rather than once per operation when another replica gives the answer. A read that ends in not-found still waits for it on each operation. This orders replicas and never removes one: reads consult every replica before giving up and writes rotate through all of them, so a stale mark changes how long an answer takes and not which answers are reachable. A replica whose process is stopped but whose transport is still up is the case it exists for — the stream opens, nothing comes back, and only the deadline tells the two apart. The mark clears on the replica's next success, and a caller cancelling its own request marks nobody.
 
 ## Tuning
 

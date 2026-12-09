@@ -393,7 +393,13 @@ func (g gate) do(t testing.TB, method, key string, body []byte) (int, []byte) {
 // goroutine other than the test's may call it; a failure is a zero status.
 func (g gate) doHeader(t testing.TB, method, key string, body []byte) (int, []byte, http.Header) {
 	t.Helper()
-	url := g.base + "/" + bucket + "/" + key
+	return g.doPath(t, method, "/"+bucket+"/"+key, body)
+}
+
+// doPath is doHeader for any path, such as a bucket other than the test's.
+func (g gate) doPath(t testing.TB, method, path string, body []byte) (int, []byte, http.Header) {
+	t.Helper()
+	url := g.base + path
 	req, err := http.NewRequest(method, url, bytes.NewReader(body)) //nolint:noctx // bounded by the client and the test.
 	if err != nil {
 		return 0, []byte(err.Error()), nil
@@ -640,6 +646,31 @@ func BenchmarkPutObjectOverBlobLane(b *testing.B) {
 				}
 			}
 		})
+	})
+	// Each PUT goes to a new bucket, so each one misses the versioning cache and
+	// reads the status from meta. put-latency-ns is the mean PUT, without the create.
+	b.Run("parallel-cold-1024KiB", func(b *testing.B) {
+		g, body := benchCluster(b, 1<<20)
+		b.SetBytes(int64(len(body)))
+		var next, putNanos atomic.Int64
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				path := fmt.Sprintf("/cold-%d", next.Add(1))
+				if status, out, _ := g.doPath(b, http.MethodPut, path, nil); status != http.StatusOK {
+					b.Errorf("CreateBucket: %d %s", status, out)
+					return
+				}
+				start := time.Now()
+				status, out, h := g.doPath(b, http.MethodPut, path+"/object", body)
+				putNanos.Add(int64(time.Since(start)))
+				if status != http.StatusOK || h.Get(degradedHeader) != "" {
+					b.Errorf("PUT: %d %q %s", status, h.Get(degradedHeader), out)
+					return
+				}
+			}
+		})
+		b.ReportMetric(float64(putNanos.Load())/float64(b.N), "put-latency-ns")
 	})
 }
 
