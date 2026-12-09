@@ -542,7 +542,7 @@ func TestUnversionedObjectHashIsUnchanged(t *testing.T) {
 
 // batchDeleteVersions sends one DeleteObjects naming key/version pairs, with
 // the given authorizer, and decodes the answer.
-func (f handlerFixture) batchDeleteVersions(t *testing.T, bucket string, authorize ObjectAuthorizer, pairs ...[2]string) DeleteResult {
+func (f handlerFixture) batchDeleteVersions(t *testing.T, bucket string, authorize ObjectAuthorizer, pairs ...[2]string) (DeleteResult, string) {
 	t.Helper()
 	var body strings.Builder
 	body.WriteString("<Delete>")
@@ -559,7 +559,7 @@ func (f handlerFixture) batchDeleteVersions(t *testing.T, bucket string, authori
 
 	var result DeleteResult
 	require.NoError(t, xml.Unmarshal(rr.Body.Bytes(), &result), rr.Body.String())
-	return result
+	return result, rr.Body.String()
 }
 
 // A client that names several versions of one key matches each answer by its
@@ -577,10 +577,13 @@ func TestBatchDeleteEchoesEachNamedVersion(t *testing.T) {
 	version, marker := listed.Versions[0].VersionId, listed.DeleteMarkers[0].VersionId
 	const missing = "ZZZZZZZZZZZZZZZZZZZZZZZZ"
 
-	result := f.batchDeleteVersions(t, "bucket", func(string, string) bool { return true },
+	result, body := f.batchDeleteVersions(t, "bucket", func(string, string) bool { return true },
 		[2]string{"a.txt", marker}, [2]string{"a.txt", version}, [2]string{"a.txt", missing})
 
 	require.Empty(t, result.Errors)
+	// The element name is what an S3 client reads, so it is checked as sent.
+	assert.Contains(t, body, "<Deleted><Key>a.txt</Key><VersionId>"+missing+"</VersionId></Deleted>")
+	assert.Contains(t, body, "<Key>a.txt</Key><VersionId>"+marker+"</VersionId><DeleteMarker>true</DeleteMarker>")
 	byVersion := map[string]DeletedObject{}
 	for _, d := range result.Deleted {
 		byVersion[d.VersionId] = d
@@ -603,8 +606,10 @@ func TestBatchDeleteErrorsNameTheirVersion(t *testing.T) {
 	require.Len(t, listed.Versions, 2)
 	refuseVersions := func(action, _ string) bool { return action != "s3:DeleteObjectVersion" }
 
-	result := f.batchDeleteVersions(t, "bucket", refuseVersions,
+	result, body := f.batchDeleteVersions(t, "bucket", refuseVersions,
 		[2]string{"a.txt", listed.Versions[0].VersionId}, [2]string{"a.txt", listed.Versions[1].VersionId})
+
+	assert.Contains(t, body, "<Key>a.txt</Key><VersionId>"+listed.Versions[0].VersionId+"</VersionId><Code>AccessDenied</Code>")
 
 	assert.Empty(t, result.Deleted)
 	require.Len(t, result.Errors, 2)
@@ -612,4 +617,26 @@ func TestBatchDeleteErrorsNameTheirVersion(t *testing.T) {
 		[]string{listed.Versions[0].VersionId, listed.Versions[1].VersionId},
 		[]string{result.Errors[0].VersionId, result.Errors[1].VersionId})
 	assert.Len(t, f.listVersions(t, "bucket").Versions, 2, "a refused version is kept")
+}
+
+// S3 caps a version ID at 1024 bytes. A longer one is refused before any
+// delete runs, rather than echoed back many times its size.
+func TestBatchDeleteRefusesAnOverlongVersionID(t *testing.T) {
+	f := newHandlerFixture("bucket")
+	require.Equal(t, http.StatusOK, f.putVersioning(t, "bucket", "Enabled").Code)
+	require.Equal(t, http.StatusOK, f.put("bucket", "a.txt", []byte("one")).Code)
+
+	body := "<Delete><Object><Key>a.txt</Key></Object><Object><Key>b.txt</Key><VersionId>" +
+		strings.Repeat("v", 1025) + "</VersionId></Object></Delete>"
+	req := httptest.NewRequest(http.MethodPost, "/bucket?delete", strings.NewReader(body)).
+		WithContext(WithObjectAuthorizer(WithBucket(context.Background(), model.Bucket{Name: "bucket"}),
+			func(string, string) bool { return true }))
+	rr := httptest.NewRecorder()
+	DeleteObjects(f.mc, f.bc, f.cache, f.cfg).ServeHTTP(rr, req)
+
+	assert.Equal(t, http.StatusBadRequest, rr.Code)
+	assert.Contains(t, rr.Body.String(), "<Code>InvalidArgument</Code>")
+	listed := f.list(t, "bucket").Contents
+	require.NotNil(t, listed, "a delete marker would hide a.txt: no entry of the batch ran")
+	assert.Len(t, *listed, 1)
 }

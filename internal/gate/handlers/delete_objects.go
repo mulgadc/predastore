@@ -26,6 +26,10 @@ const (
 	// malformed length could drive.
 	deleteObjectsBodyLimit = 4 << 20
 
+	// maxVersionIDBytes is S3's limit on a version ID. A longer one names no
+	// version, and the answer would echo it, escaped, many times its size.
+	maxVersionIDBytes = 1024
+
 	// deleteObjectsWorkers bounds how many keys are deleted at once. Each one
 	// is a metadata read, a shard fan-out and two metadata writes, and a batch
 	// of a thousand run one at a time is the round-trip cost this operation
@@ -80,6 +84,13 @@ func DeleteObjects(mc MetaClient, bc BlobClient, cache *BucketCache, cfg Config)
 			HandleError(w, r, model.NewS3Error(model.ErrMalformedXML,
 				fmt.Sprintf("A delete request must name between 1 and %d objects", maxDeleteObjects), 400))
 			return
+		}
+		for _, object := range request.Objects {
+			if len(object.VersionId) > maxVersionIDBytes {
+				HandleError(w, r, model.NewS3Error(model.ErrInvalidArgument,
+					"Invalid version id specified", 400))
+				return
+			}
 		}
 		// The whole batch is refused: deleting the other keys would act on a
 		// request whose conditions were never evaluated.
