@@ -494,9 +494,7 @@ func resendClosed(
 	if len(pending) == 0 {
 		return nil
 	}
-	if err := waitFor(ctx, cfg.retryBackoff()(0)); err != nil {
-		return err
-	}
+	// No backoff: the node is live and its old connection is already gone.
 	bound := cfg.shortWriteResendTimeout
 	if bound <= 0 {
 		bound = shortWriteResendTimeout

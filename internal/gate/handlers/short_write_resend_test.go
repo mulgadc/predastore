@@ -68,7 +68,7 @@ func TestAHolderThatStaysDownGivesADegradedAckAfterOneResend(t *testing.T) {
 	assert.Equal(t, 2, written.landedCount())
 	assert.True(t, written.degraded())
 	assert.Equal(t, 2, bc.putsOn(1), "a write at its floor sends a lost shard once more, not again")
-	assert.Equal(t, int64(1), rounds.Load())
+	assert.Zero(t, rounds.Load(), "the resend does not wait")
 }
 
 func TestAStalledResendAtTheFloorIsBounded(t *testing.T) {
