@@ -253,12 +253,23 @@ func TestAStalledCommitOfAResentShardIsBounded(t *testing.T) {
 	}
 }
 
-// stalledAbortBlob is a fakeBlob whose Abort waits until its context ends.
+// stalledAbortBlob is a fakeBlob whose Abort records its request and
+// deadline, then waits until its context ends.
 type stalledAbortBlob struct {
 	*fakeBlob
+
+	mu        sync.Mutex
+	node      config.NodeID
+	req       blob.CommitRequest
+	deadline  time.Time
+	hasCalled bool
 }
 
-func (b *stalledAbortBlob) Abort(ctx context.Context, _ config.NodeID, _ blob.CommitRequest) error {
+func (b *stalledAbortBlob) Abort(ctx context.Context, node config.NodeID, req blob.CommitRequest) error {
+	deadline, _ := ctx.Deadline()
+	b.mu.Lock()
+	b.node, b.req, b.deadline, b.hasCalled = node, req, deadline, true
+	b.mu.Unlock()
 	<-ctx.Done()
 
 	return ctx.Err()
@@ -290,4 +301,10 @@ func TestAStalledAbortOfAResentShardIsBounded(t *testing.T) {
 	case <-time.After(time.Minute):
 		t.Fatal("a stalled abort of a resent shard held the request past its bound")
 	}
+	bc.mu.Lock()
+	defer bc.mu.Unlock()
+	require.True(t, bc.hasCalled, "the resent shard is aborted")
+	assert.Equal(t, config.NodeID(2), bc.node)
+	assert.Equal(t, blob.CommitRequest{Key: model.ObjectHash("b", "k"), Index: 1, Epoch: 1}, bc.req)
+	assert.Equal(t, written.resentBy, bc.deadline, "the abort keeps the resend deadline")
 }

@@ -63,8 +63,8 @@ type faultyBlob struct {
 	closed map[shardID]bool
 	// evict, when set, drops the gate's connection to a node; closeOnce calls
 	// it once until the next newBatch, as one stall eviction does.
-	evict   func(config.NodeID)
-	evicted bool
+	evict     func(config.NodeID)
+	evictOnce *sync.Once
 	// readsDown are nodes that answer no read, as a restarted node that lost
 	// its row would.
 	readsDown []config.NodeID
@@ -120,15 +120,14 @@ func (f *faultyBlob) arm(s shardFaults) {
 	f.armed = s
 }
 
-// evictOnce drops the connection to node, the first time since newBatch.
-func (f *faultyBlob) evictOnce(node config.NodeID) {
+// evictFirst drops the connection to node, the first time since newBatch.
+// Every other caller waits until that eviction is complete.
+func (f *faultyBlob) evictFirst(node config.NodeID) {
 	f.mu.Lock()
-	evict := f.evict
-	first := !f.evicted
-	f.evicted = true
+	evict, once := f.evict, f.evictOnce
 	f.mu.Unlock()
-	if evict != nil && first {
-		evict(node)
+	if evict != nil && once != nil {
+		once.Do(func() { evict(node) })
 	}
 }
 
@@ -136,7 +135,7 @@ func (f *faultyBlob) evictOnce(node config.NodeID) {
 func (f *faultyBlob) newBatch() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.evicted = false
+	f.evictOnce = &sync.Once{}
 }
 
 // closeFirst reports whether this is the first Put of its key and index.
@@ -167,7 +166,7 @@ func (f *faultyBlob) Put(
 	switch {
 	case slices.Contains(armed.closeOnce, req.Index) && f.closeFirst(req):
 		_, _ = io.Copy(io.Discard, body)
-		f.evictOnce(node)
+		f.evictFirst(node)
 		return nil, fmt.Errorf("stream body to node %d: %w", node, transport.ErrConnClosed)
 	case slices.Contains(armed.failPut, req.Index):
 		_, _ = io.Copy(io.Discard, body)
