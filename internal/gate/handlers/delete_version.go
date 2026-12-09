@@ -107,12 +107,15 @@ func deleteNamedVersion(ctx context.Context, mc MetaClient, bc BlobClient, bucke
 		return deleteOutcome{}, model.NewS3Error(model.ErrInternalError, err.Error(), 500)
 	}
 
-	index := -1
-	for i, rec := range versions {
-		if rec.VersionID == versionID {
-			index = i
-			break
+	named := func(rec VersionRecord) bool { return rec.VersionID == versionID }
+	index := slices.IndexFunc(versions, named)
+	if index < 0 {
+		// A follower that has yet to apply the version would turn the delete
+		// into a no-op reported as done, so only a leader can confirm a miss.
+		if versions, err = leaderKeyVersions(ctx, mc, bucket, key); err != nil {
+			return deleteOutcome{}, model.NewS3Error(model.ErrInternalError, err.Error(), 500)
 		}
+		index = slices.IndexFunc(versions, named)
 	}
 	if index < 0 {
 		return deleteOutcome{}, model.ErrNoSuchKeyError.WithResource(key)

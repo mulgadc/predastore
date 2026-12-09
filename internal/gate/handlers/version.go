@@ -210,7 +210,19 @@ func deleteVersionRecord(ctx context.Context, mc MetaClient, bucket, key string,
 // and what makes a suspended write replace the null version by the ordinary
 // unversioned write path rather than by a second mechanism.
 func keyVersions(ctx context.Context, mc MetaClient, bucket, key string) ([]VersionRecord, error) {
-	items, err := metaScan(ctx, mc, model.TableObjectVersions, versionKeyPrefix(bucket, key), 0)
+	return scanKeyVersions(ctx, mc, bucket, key, metaScan)
+}
+
+// leaderKeyVersions is keyVersions with the index read from a leader. The
+// null version needs no leader: a Get miss already asks every replica.
+func leaderKeyVersions(ctx context.Context, mc MetaClient, bucket, key string) ([]VersionRecord, error) {
+	return scanKeyVersions(ctx, mc, bucket, key, metaLeaderScan)
+}
+
+type metaScanner func(ctx context.Context, mc MetaClient, table, prefix string, limit int) ([]meta.Item, error)
+
+func scanKeyVersions(ctx context.Context, mc MetaClient, bucket, key string, scan metaScanner) ([]VersionRecord, error) {
+	items, err := scan(ctx, mc, model.TableObjectVersions, versionKeyPrefix(bucket, key), 0)
 	if err != nil {
 		return nil, err
 	}

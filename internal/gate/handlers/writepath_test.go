@@ -137,6 +137,10 @@ func (m *fakeMeta) Scan(_ context.Context, prefix string, limit int) ([]meta.Ite
 }
 
 // ScanFrom is Scan over the keys that sort strictly after after.
+func (m *fakeMeta) LeaderScanFrom(ctx context.Context, prefix, after string, limit int) ([]meta.Item, error) {
+	return m.ScanFrom(ctx, prefix, after, limit)
+}
+
 func (m *fakeMeta) ScanFrom(_ context.Context, prefix, after string, limit int) ([]meta.Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

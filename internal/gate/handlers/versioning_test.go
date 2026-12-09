@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/predastore/internal/gate/model"
+	"github.com/mulgadc/predastore/internal/meta"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -544,6 +546,11 @@ func TestUnversionedObjectHashIsUnchanged(t *testing.T) {
 // the given authorizer, and decodes the answer.
 func (f handlerFixture) batchDeleteVersions(t *testing.T, bucket string, authorize ObjectAuthorizer, pairs ...[2]string) (DeleteResult, string) {
 	t.Helper()
+	return f.batchDeleteVersionsVia(t, f.mc, bucket, authorize, pairs...)
+}
+
+func (f handlerFixture) batchDeleteVersionsVia(t *testing.T, mc MetaClient, bucket string, authorize ObjectAuthorizer, pairs ...[2]string) (DeleteResult, string) {
+	t.Helper()
 	var body strings.Builder
 	body.WriteString("<Delete>")
 	for _, p := range pairs {
@@ -554,7 +561,7 @@ func (f handlerFixture) batchDeleteVersions(t *testing.T, bucket string, authori
 	req := httptest.NewRequest(http.MethodPost, "/"+bucket+"?delete", strings.NewReader(body.String())).
 		WithContext(WithObjectAuthorizer(WithBucket(context.Background(), model.Bucket{Name: bucket}), authorize))
 	rr := httptest.NewRecorder()
-	DeleteObjects(f.mc, f.bc, f.cache, f.cfg).ServeHTTP(rr, req)
+	DeleteObjects(mc, f.bc, f.cache, f.cfg).ServeHTTP(rr, req)
 	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 
 	var result DeleteResult
@@ -639,4 +646,66 @@ func TestBatchDeleteRefusesAnOverlongVersionID(t *testing.T) {
 	listed := f.list(t, "bucket").Contents
 	require.NotNil(t, listed, "a delete marker would hide a.txt: no entry of the batch ran")
 	assert.Len(t, *listed, 1)
+}
+
+// staleVersionsMeta scans as a follower that has yet to apply any version row.
+// Its leader sees every row, or fails with leaderErr when that is set.
+type staleVersionsMeta struct {
+	*fakeMeta
+
+	leaderErr error
+}
+
+func (m staleVersionsMeta) Scan(ctx context.Context, prefix string, limit int) ([]meta.Item, error) {
+	if strings.HasPrefix(prefix, tablePrefix(model.TableObjectVersions)) {
+		return nil, nil
+	}
+	return m.fakeMeta.Scan(ctx, prefix, limit)
+}
+
+func (m staleVersionsMeta) LeaderScanFrom(ctx context.Context, prefix, after string, limit int) ([]meta.Item, error) {
+	if m.leaderErr != nil {
+		return nil, m.leaderErr
+	}
+	return m.fakeMeta.LeaderScanFrom(ctx, prefix, after, limit)
+}
+
+// A follower that missed a version must not turn its delete into a no-op that
+// is reported as done: the leader finds the version and it is deleted.
+func TestBatchDeleteFindsAVersionAFollowerMissed(t *testing.T) {
+	f := newHandlerFixture("bucket")
+	require.Equal(t, http.StatusOK, f.putVersioning(t, "bucket", "Enabled").Code)
+	require.Equal(t, http.StatusOK, f.put("bucket", "a.txt", []byte("one")).Code)
+	require.Equal(t, http.StatusOK, f.put("bucket", "a.txt", []byte("two")).Code)
+	listed := f.listVersions(t, "bucket")
+	require.Len(t, listed.Versions, 2)
+	older := listed.Versions[1].VersionId
+
+	result, _ := f.batchDeleteVersionsVia(t, staleVersionsMeta{fakeMeta: f.mc}, "bucket",
+		func(string, string) bool { return true }, [2]string{"a.txt", older})
+
+	require.Empty(t, result.Errors)
+	require.Len(t, result.Deleted, 1)
+	remaining := f.listVersions(t, "bucket").Versions
+	require.Len(t, remaining, 1, "the version is gone, not only reported gone")
+	assert.NotEqual(t, older, remaining[0].VersionId)
+}
+
+// When no leader can confirm the miss, the entry fails rather than claiming
+// a delete that may not have happened.
+func TestBatchDeleteFailsAMissNoLeaderConfirms(t *testing.T) {
+	f := newHandlerFixture("bucket")
+	require.Equal(t, http.StatusOK, f.putVersioning(t, "bucket", "Enabled").Code)
+	require.Equal(t, http.StatusOK, f.put("bucket", "a.txt", []byte("one")).Code)
+	version := f.listVersions(t, "bucket").Versions[0].VersionId
+	stale := staleVersionsMeta{fakeMeta: f.mc, leaderErr: errors.New("no leader")}
+
+	result, _ := f.batchDeleteVersionsVia(t, stale, "bucket",
+		func(string, string) bool { return true }, [2]string{"a.txt", version})
+
+	assert.Empty(t, result.Deleted)
+	require.Len(t, result.Errors, 1)
+	assert.Equal(t, "InternalError", result.Errors[0].Code)
+	assert.Equal(t, version, result.Errors[0].VersionId)
+	assert.Len(t, f.listVersions(t, "bucket").Versions, 1)
 }
