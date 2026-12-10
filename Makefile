@@ -152,8 +152,10 @@ install: ./bin/s3d
 
 # Preflight — runs the same checks as GitHub Actions (lint + security + tests).
 # Use this before committing to catch CI failures locally.
+# test-integration is left out on purpose: no file carries the integration tag,
+# so it would rerun the whole suite. Add it back when a tagged suite lands.
 preflight:
-	@$(MAKE) --no-print-directory QUIET=1 lint govulncheck test-cover diff-coverage test-integration
+	@$(MAKE) --no-print-directory QUIET=1 lint govulncheck test-cover diff-coverage
 	@echo -e "\n ✅ Preflight passed — safe to commit."
 
 # Run unit tests
