@@ -57,8 +57,11 @@ func TestFreshAuthorityQuorumRejectsAnOldTerm(t *testing.T) {
 		return true
 	}, 3*time.Second, 10*time.Millisecond)
 
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	require.False(t, replica.confirmAuthorityQuorum(ctx, term-1, voters))
-	require.True(t, replica.confirmAuthorityQuorum(ctx, term, voters))
+	probe := func(term uint64) bool {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		return replica.confirmAuthorityQuorum(ctx, term, voters)
+	}
+	require.False(t, probe(term-1))
+	require.True(t, probe(term))
 }
