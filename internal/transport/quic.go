@@ -10,6 +10,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
@@ -249,45 +250,52 @@ func listenQUICConfig() *quic.Config {
 
 // The connection takes the lower of both ends' idle timeouts, so this applies
 // at both ends. A live peer acknowledges a keepalive from its connection loop,
-// which no disk write waits on.
-var shortMaxIdleTimeout = 10 * time.Second
+// which no disk write waits on. Atomic, because a test restores it while a
+// detached dial can still read it.
+var shortMaxIdleTimeout = newDuration(10 * time.Second)
 
 // dialHandshakeIdleTimeout is how long one dial waits for a silent peer.
-var dialHandshakeIdleTimeout = 5 * time.Second
+var dialHandshakeIdleTimeout = newDuration(5 * time.Second)
+
+func newDuration(d time.Duration) *atomic.Int64 {
+	v := new(atomic.Int64)
+	v.Store(int64(d))
+	return v
+}
 
 // ShortMaxIdleTimeout reports the idle timeout of a short-idle connection.
-func ShortMaxIdleTimeout() time.Duration { return shortMaxIdleTimeout }
+func ShortMaxIdleTimeout() time.Duration { return time.Duration(shortMaxIdleTimeout.Load()) }
 
 // SetShortMaxIdleTimeout lets a test that waits out the idle timeout shorten
-// it. Call it before any dial, and call restore after the last connection ends.
+// it, and returns a function that puts the previous value back.
 func SetShortMaxIdleTimeout(d time.Duration) (restore func()) {
-	prev := shortMaxIdleTimeout
-	shortMaxIdleTimeout = d
-	return func() { shortMaxIdleTimeout = prev }
+	prev := shortMaxIdleTimeout.Swap(int64(d))
+	return func() { shortMaxIdleTimeout.Store(prev) }
 }
 
 // DialHandshakeIdleTimeout reports how long one dial waits for a silent peer.
-func DialHandshakeIdleTimeout() time.Duration { return dialHandshakeIdleTimeout }
+func DialHandshakeIdleTimeout() time.Duration {
+	return time.Duration(dialHandshakeIdleTimeout.Load())
+}
 
 // SetDialHandshakeIdleTimeout lets a test that dials a silent peer shorten the
-// wait. Call it before any dial, and call restore after the last dial ends.
+// wait, and returns a function that puts the previous value back.
 func SetDialHandshakeIdleTimeout(d time.Duration) (restore func()) {
-	prev := dialHandshakeIdleTimeout
-	dialHandshakeIdleTimeout = d
-	return func() { dialHandshakeIdleTimeout = prev }
+	prev := dialHandshakeIdleTimeout.Swap(int64(d))
+	return func() { dialHandshakeIdleTimeout.Store(prev) }
 }
 
 func (qt *QUICTransport) dialConfig(remote net.Addr) *quic.Config {
 	cfg := dialQUICConfig()
 	if _, ok := qt.shortIdle[remote.String()]; ok {
-		cfg.MaxIdleTimeout = shortMaxIdleTimeout
+		cfg.MaxIdleTimeout = ShortMaxIdleTimeout()
 	}
 	return cfg
 }
 
 func dialQUICConfig() *quic.Config {
 	return &quic.Config{
-		HandshakeIdleTimeout:           dialHandshakeIdleTimeout,
+		HandshakeIdleTimeout:           DialHandshakeIdleTimeout(),
 		KeepAlivePeriod:                15 * time.Second,
 		MaxIdleTimeout:                 60 * time.Second,
 		MaxIncomingStreams:             1000,

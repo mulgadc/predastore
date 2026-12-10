@@ -267,9 +267,10 @@ func TestGateDoesNotRedialASilentBlobNodeOnEachPut(t *testing.T) {
 	start = time.Now()
 	overwrite := []byte("first object, overwritten")
 	status, out := g.do(t, http.MethodPut, "first", overwrite)
+	elapsed = time.Since(start)
 	require.Equal(t, http.StatusOK, status, "overwrite: %s", out)
-	t.Logf("the overwrite took %s", time.Since(start))
-	require.Less(t, time.Since(start), transport.DialHandshakeIdleTimeout(),
+	t.Logf("the overwrite took %s", elapsed)
+	require.Less(t, elapsed, transport.DialHandshakeIdleTimeout(),
 		"an overwrite waited for a dial to the silent node")
 	status, got := g.do(t, http.MethodGet, "first", nil)
 	require.Equal(t, http.StatusOK, status, "GET first: %s", got)
