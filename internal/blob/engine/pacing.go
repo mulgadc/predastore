@@ -277,7 +277,7 @@ func (c *compactor) maybeRetainedTick() {
 		return
 	}
 	now := c.store.clock.Now()
-	if now.Sub(c.lastRetained) < retainedSweepInterval {
+	if now.Sub(c.lastRetained) < RetainedSweepInterval {
 		return
 	}
 	c.lastRetained = now

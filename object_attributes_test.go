@@ -32,11 +32,11 @@ const (
 
 // startAuthedHost runs one process with a gate, a meta replica and three blob
 // nodes, one service account and one bucket it owns, and returns the gate's
-// URL and a client that trusts its certificate once /readyz answers.
+// URL and a client that trusts its certificate once the gate answers.
 func startAuthedHost(t *testing.T) (string, *http.Client) {
 	t.Helper()
-	base, client, adminPort := launchAuthedHost(t)
-	awaitProbe(t, "http://127.0.0.1:"+strconv.Itoa(adminPort)+"/readyz", http.StatusOK)
+	base, client, _ := launchAuthedHost(t)
+	awaitGate(t, client, base+"/")
 	return base, client
 }
 
@@ -121,8 +121,8 @@ func TestObjectAttributesSurviveTheWholeStack(t *testing.T) {
 	base, client := startAuthedHost(t)
 	url := base + "/" + attrsBucket + "/doc.txt"
 
-	// The gate binds after the election /readyz waits on, so the first request
-	// can still arrive before its listener exists.
+	// The retry covers a first request that arrives before the gate listener
+	// exists.
 	var put *http.Response
 	deadline := time.Now().Add(20 * time.Second)
 	for {

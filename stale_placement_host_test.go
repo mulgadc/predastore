@@ -61,7 +61,6 @@ func startStaleHost(t *testing.T) (*s3Client, *config.Config) {
 	t.Helper()
 	client, cfg := staleHostConfig(t)
 	runHost(t, cfg, newMasterKey(t))
-	awaitProbe(t, "http://127.0.0.1:"+strconv.Itoa(cfg.Hosts[0].AdminPort)+"/readyz", http.StatusOK)
 	awaitGate(t, client.http, client.base+"/")
 	return client, cfg
 }
@@ -175,7 +174,6 @@ func recoveryHostStarter(t *testing.T, cfg *config.Config, client *s3Client) fun
 			}
 		})
 		t.Cleanup(stop)
-		awaitProbe(t, "http://127.0.0.1:"+strconv.Itoa(cfg.Hosts[0].AdminPort)+"/readyz", http.StatusOK)
 		awaitGate(t, client.http, client.base+"/")
 		return stop
 	}
