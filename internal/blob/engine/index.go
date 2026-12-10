@@ -7,9 +7,14 @@ import (
 )
 
 // openIndex opens the badger instance backing the store's on-disk index,
-// which maps keys to extents and carries the tombstone namespace.
-func openIndex(dir string) (*badger.DB, error) {
-	return badger.Open(badger.DefaultOptions(dir).WithLoggingLevel(badger.WARNING))
+// which maps keys to extents and carries the tombstone namespace. A memtable
+// size of zero keeps badger's default.
+func openIndex(dir string, memTableSize int64) (*badger.DB, error) {
+	opts := badger.DefaultOptions(dir).WithLoggingLevel(badger.WARNING)
+	if memTableSize > 0 {
+		opts = opts.WithMemTableSize(memTableSize)
+	}
+	return badger.Open(opts)
 }
 
 // indexGet returns a copy of the value stored under key. A missing key

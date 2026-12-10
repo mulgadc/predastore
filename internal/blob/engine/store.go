@@ -41,6 +41,9 @@ type Store struct {
 	// The on-disk index: key -> extent, plus the tombstone namespace.
 	index *badger.DB
 
+	// indexMemTableSize overrides badger's memtable size; zero keeps the default.
+	indexMemTableSize int64
+
 	// Unbounded: entries accumulate as the store touches old segments. Fine at
 	// single-data-dir scale; thousands of distinct segments would want an LRU.
 	segCache map[uint64]*segment
@@ -208,6 +211,16 @@ func WithMaxSegSize(n uint64) Option {
 	}
 }
 
+// WithIndexMemTableSize sets the memtable size of the store's badger index.
+// Badger zeroes the whole memtable on each open, so a test that opens many
+// stores can use a smaller one. Without this option, badger's default applies.
+func WithIndexMemTableSize(n int64) Option {
+	return func(s *Store) error {
+		s.indexMemTableSize = n
+		return nil
+	}
+}
+
 // WithCompaction starts a background compactor that reclaims dead space on the
 // given interval. A non-positive interval falls back to
 // defaultCompactionInterval. Without this option, no compaction goroutine runs.
@@ -371,7 +384,7 @@ func Open(dir string, opts ...Option) (store *Store, err error) {
 		return nil, fmt.Errorf("save state: %w", err)
 	}
 
-	store.index, err = openIndex(filepath.Join(dir, indexFilename))
+	store.index, err = openIndex(filepath.Join(dir, indexFilename), store.indexMemTableSize)
 	if err != nil {
 		return nil, fmt.Errorf("open disk index: %w", err)
 	}
