@@ -1,8 +1,14 @@
 package handlers
 
 import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/mulgadc/predastore/internal/gate/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -40,4 +46,38 @@ func TestParseCopySourceRejects(t *testing.T) {
 			assert.Error(t, err)
 		})
 	}
+}
+
+// AWS copies at most 5 GiB in one CopyObject; a larger source needs
+// UploadPartCopy. The source record claims the larger size, so no test has
+// to write 5 GiB to reach the limit.
+func TestCopyObjectRefusesASourceLargerThanTheCopyLimit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	f := newWriteFixture(2, 1)
+	srcHash := model.ObjectHash(copyTestBucket, "big")
+	place, _, err := f.write(ctx, srcHash, bytes.NewReader(randomBytes(t, 4096)), 4096)
+	require.NoError(t, err)
+	place.Size = 5368709120 + 1
+	f.publish(t, srcHash, place)
+	require.NoError(t, metaPut(ctx, f.mc, model.TableObjects, objectARN(copyTestBucket, "big"), srcHash[:]))
+
+	r := copyObjectRequest(http.MethodPut, "dst", "")
+	r.Header.Set("X-Amz-Copy-Source", "/"+copyTestBucket+"/big")
+	w := httptest.NewRecorder()
+	CopyObject(f.mc, f.bc, f.ring, copyTestCache(), f.cfg).ServeHTTP(w, r)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+
+	var got S3Error
+	require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &got))
+	assert.Equal(t, "InvalidRequest", got.Code)
+	assert.Equal(t, "The specified copy source is larger than the maximum allowable size "+
+		"for a copy source: 5368709120", got.Message)
+
+	dstHash := model.ObjectHash(copyTestBucket, "dst")
+	_, err = metaGet(ctx, f.mc, model.TableObjects, string(dstHash[:]))
+	assert.Error(t, err, "a refused copy must publish no destination placement")
+	_, err = metaGet(ctx, f.mc, model.TableObjects, objectARN(copyTestBucket, "dst"))
+	assert.Error(t, err, "a refused copy must publish no destination key")
 }
