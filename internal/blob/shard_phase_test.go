@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mulgadc/predastore/internal/blob"
@@ -27,7 +28,12 @@ func TestObservedShardWritePhases(t *testing.T) {
 		require.NoError(t, err, "%s", output)
 		return
 	}
+	synctest.Test(t, observeShardWritePhases)
+}
 
+// The fake clock starts the server's commit sleep and the client's
+// prepare_reply timer at the same instant, so the full delay is the bound.
+func observeShardWritePhases(t *testing.T) {
 	ctx := t.Context()
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
