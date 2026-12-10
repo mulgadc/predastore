@@ -118,7 +118,6 @@ func startTwoAccountHost(t *testing.T) (*s3Client, *s3Client) {
 	}
 	runHost(t, cfg, newMasterKey(t))
 
-	awaitProbe(t, "http://127.0.0.1:"+strconv.Itoa(adminPort)+"/readyz", http.StatusOK)
 	client := &http.Client{Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}}

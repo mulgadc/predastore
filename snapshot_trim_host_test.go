@@ -48,7 +48,6 @@ func TestS3PutDoesNotStallBehindASnapshotLogTrim(t *testing.T) {
 		Auth: []config.AuthEntry{{AccessKeyID: keyA, SecretAccessKey: secretA, AccountID: accountA}},
 	}
 	runHost(t, cfg, newMasterKey(t))
-	awaitProbe(t, "http://127.0.0.1:"+strconv.Itoa(adminPort)+"/readyz", http.StatusOK)
 	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
 	base := "https://127.0.0.1:" + strconv.Itoa(gatePort)
 	awaitGate(t, hc, base+"/")

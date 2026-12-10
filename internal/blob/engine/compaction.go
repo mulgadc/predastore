@@ -375,7 +375,16 @@ const retainedMaxAge = 5 * time.Minute
 // is far shorter than the compaction cycle because it bounds the disk a
 // released generation holds after its writer has finished with it, and the
 // scan it runs is cheap next to a compaction pass.
-const retainedSweepInterval = 15 * time.Second
+var retainedSweepInterval = 15 * time.Second
+
+// SetRetainedSweepInterval sets the retained sweep interval for stores opened
+// after the call and returns a restore function. Only tests call it, before
+// any store opens and after every store closes.
+func SetRetainedSweepInterval(d time.Duration) (restore func()) {
+	prev := retainedSweepInterval
+	retainedSweepInterval = d
+	return func() { retainedSweepInterval = prev }
+}
 
 // releaseStamp reports when a retained generation was released, or zero if no
 // publisher has released it.

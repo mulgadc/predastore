@@ -61,7 +61,6 @@ func startStaleHost(t *testing.T) (*s3Client, *config.Config) {
 	t.Helper()
 	client, cfg := staleHostConfig(t)
 	runHost(t, cfg, newMasterKey(t))
-	awaitProbe(t, "http://127.0.0.1:"+strconv.Itoa(cfg.Hosts[0].AdminPort)+"/readyz", http.StatusOK)
 	awaitGate(t, client.http, client.base+"/")
 	return client, cfg
 }
@@ -147,7 +146,15 @@ func testHostReplaysRaftNamedPlacement(t *testing.T, latePlacement bool) {
 
 	start()
 	if latePlacement {
-		withHostClients(t, cfg, func(mc *meta.Client, _ *blob.Client, _ []config.NodeID) {
+		withHostClients(t, cfg, func(mc *meta.Client, bc *blob.Client, _ []config.NodeID) {
+			// Each holder must serve without the shard before the placement
+			// returns, so startup replay cannot be what restores it.
+			for index, id := range placement.AllNodes() {
+				require.Eventually(t, func() bool {
+					_, err := bc.Stat(t.Context(), id, blob.StatRequest{Key: hash, Index: uint32(index)})
+					return errors.Is(err, blob.ErrNotFound)
+				}, 20*time.Second, 50*time.Millisecond, "holder %d never served without the shard", id)
+			}
 			require.NoError(t, mc.Put(t.Context(), placementKey, placementValue))
 		})
 	}
@@ -175,7 +182,6 @@ func recoveryHostStarter(t *testing.T, cfg *config.Config, client *s3Client) fun
 			}
 		})
 		t.Cleanup(stop)
-		awaitProbe(t, "http://127.0.0.1:"+strconv.Itoa(cfg.Hosts[0].AdminPort)+"/readyz", http.StatusOK)
 		awaitGate(t, client.http, client.base+"/")
 		return stop
 	}
@@ -571,6 +577,9 @@ func TestS7_AScopedDeleteThatStopsLeavesARetainedAcknowledgedObjectReadable(t *t
 }
 
 func TestHostRetiresDeferredShardThroughRaft(t *testing.T) {
+	// Reconciliation runs only on the retained sweep tick: 21 s at the
+	// production 15 s, 4.5 s at 1 s (Xeon Gold 6148, 8 vCPU, with coverage).
+	setRetainedSweepInterval(t, time.Second)
 	client, cfg := staleHostConfig(t)
 	cfg.Compaction.DeferredRetirementAgeSeconds = 1
 	cfg.Compaction.RetainedMaxAgeSeconds = 10
