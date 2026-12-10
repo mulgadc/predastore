@@ -19,6 +19,9 @@ import (
 var metricReader *sdkmetric.ManualReader
 
 func TestMain(m *testing.M) {
+	// The stall tests took 6.6 s and 2.8 s at 2 s / 250 ms, and 2.9 s and
+	// 1.35 s at 500 ms / 50 ms (Xeon Gold 6148, 8 vCPU).
+	stallBound, stallPoll = 500*time.Millisecond, 50*time.Millisecond
 	metricReader = sdkmetric.NewManualReader()
 	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader)))
 	os.Exit(m.Run())
