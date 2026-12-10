@@ -965,6 +965,34 @@ node_meta_status() {
     "$META_PROBE" -config "$NODE_CONFIG" -ca "$CA_FILE" "$@" 2>/dev/null || true
 }
 
+# leader_applied reads the meta leader's applied index, empty when no leader
+# answered.
+leader_applied() {
+    node_meta_status "${NODE_META_ALL[@]}" \
+        | awk '!f && /is_leader=true/ { for (i = 1; i <= NF; i++) if ($i ~ /^applied=/) { sub(/^applied=/, "", $i); print $i; f = 1; break } }'
+}
+
+# snapshot_index reads the log index of the newest snapshot one host
+# persisted, 0 when it persisted none.
+snapshot_index() {
+    local index
+    index="$(grep -h 'meta: snapshot persisted' "$PREDA_DIR/$1/logs/host-$2.log" 2>/dev/null \
+        | tail -1 | grep -oP '"index":\K[0-9]+' || true)"
+    echo "${index:-0}"
+}
+
+# snapshot_past waits up to 30s for one host to persist a snapshot past a log
+# index.
+snapshot_past() {
+    local waited=0
+    while [ "$waited" -lt 30 ]; do
+        [ "$(snapshot_index "$1" "$2")" -gt "$3" ] && return 0
+        sleep 2
+        waited=$(( waited + 2 ))
+    done
+    return 1
+}
+
 # rejoined waits for one replica's applied index to reach the leader's. That is
 # the property, and it is the reason nothing here asserts on a duration: a node
 # that caught up in 40s on a loaded machine is not a failure, and a node that
@@ -973,8 +1001,7 @@ rejoined() {
     local victim_meta="$1" deadline applied leader
     deadline=$(( $(date +%s) + NODE_DEADLINE ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
-        leader="$(node_meta_status "${NODE_META_ALL[@]}" \
-            | awk '!f && /is_leader=true/ { for (i = 1; i <= NF; i++) if ($i ~ /^applied=/) { sub(/^applied=/, "", $i); print $i; f = 1; break } }')"
+        leader="$(leader_applied)"
         applied="$(node_meta_status "$victim_meta" \
             | awk -v n="$victim_meta" '$1 == "node=" n { for (i = 1; i <= NF; i++) if ($i ~ /^applied=/) { sub(/^applied=/, "", $i); print $i } }')"
         if [ -n "$leader" ] && [ -n "$applied" ] && [ "$applied" -ge "$leader" ]; then
@@ -1041,7 +1068,8 @@ run_node_recovery() {
     # Objects written while the victim is still up, so its metadata store holds
     # rows the snapshot will also hold. Without them every row is new on the way
     # back and the restore cannot show it kept anything.
-    local pre_keys=() pre_accepted=0
+    local pre_keys=() pre_accepted=0 pre_from stop_at host
+    pre_from="$(leader_applied)"
     for i in $(seq 1 "$NODE_PREKEYS"); do
         pre_keys+=("$(printf '%s-pre-%03d.bin' "$NODE_MODE" "$i")")
     done
@@ -1055,6 +1083,15 @@ run_node_recovery() {
     node_check "$([ "$pre_accepted" -eq "$NODE_PREKEYS" ] && echo true || echo false)" \
         "all $NODE_PREKEYS objects predating the outage landed while host $victim was up"
 
+    # Boot restores the victim's newest local snapshot before any install, so
+    # the install can report kept rows only if that snapshot holds a row
+    # written above.
+    if [ "$pin" = true ] && [ "$wipe" = false ]; then
+        snapshot_past "$cluster" "$victim" "${pre_from:-0}" \
+            || fail "$NODE_MODE: host $victim persisted no snapshot past index ${pre_from:-0}; its newest is at $(snapshot_index "$cluster" "$victim")"
+    fi
+
+    stop_at="$(leader_applied)"
     before="$(installs_seen "$cluster" "$victim")"
     stop_host "$cluster" "$victim"
 
@@ -1072,18 +1109,14 @@ run_node_recovery() {
     [ "$accepted" -eq "$NODE_KEYS" ] \
         || fail "$NODE_MODE: writes did not land, so nothing below is attributable"
 
-    # The two snapshot cases need the leader to have compacted past the
-    # returning node's position. The threshold is 4 and the interval 1s, so a
-    # dozen writes and a few seconds is enough; waiting for the leader to say it
-    # persisted one is better than assuming it.
+    # The snapshot cases need the leader to compact past the victim's position.
+    # Every surviving replica must snapshot past it, so the leader does too.
     if [ "$pin" = true ]; then
-        local waited=0
-        while [ "$waited" -lt 30 ]; do
-            grep -qh 'meta: snapshot persisted' "$PREDA_DIR/$cluster"/logs/host-*.log 2>/dev/null && break
-            sleep 2
-            waited=$(( waited + 2 ))
+        for host in $(meta_nodes "$config" | awk -v v="$victim" '$1 != v { print $1 }'); do
+            snapshot_past "$cluster" "$host" "${stop_at:-0}" \
+                || fail "$NODE_MODE: host $host persisted no snapshot past index ${stop_at:-0}; its newest is at $(snapshot_index "$cluster" "$host")"
         done
-        log "$NODE_MODE: leader persisted a snapshot after ${waited}s"
+        log "$NODE_MODE: every surviving replica persisted a snapshot past index ${stop_at:-0}"
     fi
 
     if [ "$wipe" = true ]; then
