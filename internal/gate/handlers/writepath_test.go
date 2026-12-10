@@ -311,7 +311,7 @@ func (b *fakeBlob) Abort(_ context.Context, _ config.NodeID, req blob.CommitRequ
 	return nil
 }
 
-func (b *fakeBlob) Get(_ context.Context, _ config.NodeID, req blob.GetRequest) (io.ReadCloser, error) {
+func (b *fakeBlob) Get(ctx context.Context, _ config.NodeID, req blob.GetRequest) (io.ReadCloser, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -340,8 +340,17 @@ func (b *fakeBlob) Get(_ context.Context, _ config.NodeID, req blob.GetRequest) 
 	if b.shortGetOn != nil && b.shortGetOn(req) && len(data) > 0 {
 		data = data[:len(data)-1]
 	}
-	return io.NopCloser(&tallyingReader{r: bytes.NewReader(data), n: &b.getBytes}), nil
+	tally := &b.getBytes
+	if own, ok := ctx.Value(requestTally{}).(*atomic.Int64); ok {
+		tally = own
+	}
+	return io.NopCloser(&tallyingReader{r: bytes.NewReader(data), n: tally}), nil
 }
+
+// requestTally keys a per-request byte counter in a request context. A read
+// that outlives its response then adds to its own request's count, not the
+// next one's.
+type requestTally struct{}
 
 // tallyingReader adds what a shard stream hands over to a shared counter. The
 // production countingReader is per-stream and unsynchronised; shard reads run

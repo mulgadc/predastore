@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/klauspost/reedsolomon"
@@ -258,25 +259,21 @@ func TestARangedReadCostsOnlyTheStripesItTouches(t *testing.T) {
 		{size - 2, size - 1},                         // one block: the fast path
 		{0, size - 1},                                // the whole object
 	}
-	// One tally over one object, so the ranges run in sequence rather than as
-	// parallel subtests: a shared counter cannot attribute concurrent reads.
-	// A direct read's losing hedge arm can still deliver its bytes after the
-	// response, so the tally may carry the previous range's bytes once more
-	// from each shard.
-	var previous int64
+	// Each range has its own tally: a losing hedge arm can deliver after the
+	// response, and a shared counter would charge its bytes to the next range.
 	for _, r := range ranges {
+		var read atomic.Int64
 		req := objectRequest(http.MethodGet, "k", "")
+		req = req.WithContext(context.WithValue(req.Context(), requestTally{}, &read))
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", r.start, r.end))
 
-		f.bc.getBytes.Store(0)
 		w := httptest.NewRecorder()
 		GetObject(f.mc, f.bc, f.ring, testCache(), f.cfg).ServeHTTP(w, req)
 
 		require.Equal(t, http.StatusPartialContent, w.Code, "range %d-%d", r.start, r.end)
 		require.Equal(t, body[r.start:r.end+1], w.Body.Bytes(), "range %d-%d", r.start, r.end)
-		assert.LessOrEqualf(t, f.bc.getBytes.Load(), touched(r.start, r.end)+previous*int64(f.cfg.TotalShards()),
+		assert.LessOrEqualf(t, read.Load(), touched(r.start, r.end),
 			"range %d-%d of %d bytes read %d from the nodes, more than the %d its stripes hold",
-			r.start, r.end, r.end-r.start+1, f.bc.getBytes.Load(), touched(r.start, r.end))
-		previous = r.end - r.start + 1
+			r.start, r.end, r.end-r.start+1, read.Load(), touched(r.start, r.end))
 	}
 }
