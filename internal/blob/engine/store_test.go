@@ -26,6 +26,7 @@ func TestStore(t *testing.T) {
 			dir,
 			engine.WithMaxSegSize(rapid.Uint64Range(16*engine.KiB, 1*engine.MiB).Draw(rt, "maxSegSize")),
 			engine.WithAEAD(aead),
+			engine.WithIndexMemTableSize(pbtIndexMemTableSize),
 		)
 		if err != nil {
 			rt.Fatalf("open: %v", err)

@@ -15,6 +15,11 @@ import (
 const (
 	pbtFragBodySize = 8 * engine.KiB
 	pbtMaxValueSize = 64 * engine.KiB
+
+	// pbtIndexMemTableSize keeps each open cheap: zeroing the default 64 MiB
+	// memtable was most of the CPU. With 8 MiB this package took 12-14 s, not
+	// 23 s, under -cover (Xeon Gold 6148, 8 vCPU, 2026-12-10).
+	pbtIndexMemTableSize = 8 * engine.MiB
 )
 
 // readBody randomizes between io.ReadAll and WriteTo so both reader paths
@@ -88,7 +93,7 @@ func (sm *baseSM) Open(t *rapid.T) {
 		t.Skip("already open")
 	}
 
-	realSt, err := engine.Open(sm.Dir, engine.WithAEAD(sm.AEAD))
+	realSt, err := engine.Open(sm.Dir, engine.WithAEAD(sm.AEAD), engine.WithIndexMemTableSize(pbtIndexMemTableSize))
 	if err != nil {
 		if sm.Strict() {
 			t.Fatalf("open: real=%v", err)
