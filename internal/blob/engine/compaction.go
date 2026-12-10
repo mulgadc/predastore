@@ -77,7 +77,7 @@ func (c *compactor) loop() {
 	// cycle relocates extents and rewrites segments; this is one scan of the
 	// retained namespace, and it is what decides how long a writer's released
 	// generation keeps holding disk.
-	retained := time.NewTicker(RetainedSweepInterval)
+	retained := time.NewTicker(retainedSweepInterval)
 	defer retained.Stop()
 
 	for {
@@ -85,7 +85,7 @@ func (c *compactor) loop() {
 		case <-c.done:
 			return
 		case <-retained.C:
-			if store.clock.Now().Sub(c.lastRetained) >= RetainedSweepInterval/2 {
+			if store.clock.Now().Sub(c.lastRetained) >= retainedSweepInterval/2 {
 				c.lastRetained = store.clock.Now()
 				store.retainedTick()
 			}
@@ -371,11 +371,20 @@ func (store *Store) sweepPrepared(maxAge time.Duration) (int, error) {
 // which is not this change.
 const retainedMaxAge = 5 * time.Minute
 
-// RetainedSweepInterval is how often superseded generations are reclaimed. It
+// retainedSweepInterval is how often superseded generations are reclaimed. It
 // is far shorter than the compaction cycle because it bounds the disk a
 // released generation holds after its writer has finished with it, and the
 // scan it runs is cheap next to a compaction pass.
-var RetainedSweepInterval = 15 * time.Second
+var retainedSweepInterval = 15 * time.Second
+
+// SetRetainedSweepInterval sets the retained sweep interval for stores opened
+// after the call and returns a restore function. Only tests call it, before
+// any store opens and after every store closes.
+func SetRetainedSweepInterval(d time.Duration) (restore func()) {
+	prev := retainedSweepInterval
+	retainedSweepInterval = d
+	return func() { retainedSweepInterval = prev }
+}
 
 // releaseStamp reports when a retained generation was released, or zero if no
 // publisher has released it.

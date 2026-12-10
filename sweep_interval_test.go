@@ -12,7 +12,5 @@ import (
 // has stopped and no compactor still reads the value.
 func setRetainedSweepInterval(t *testing.T, d time.Duration) {
 	t.Helper()
-	prev := engine.RetainedSweepInterval
-	engine.RetainedSweepInterval = d
-	t.Cleanup(func() { engine.RetainedSweepInterval = prev })
+	t.Cleanup(engine.SetRetainedSweepInterval(d))
 }

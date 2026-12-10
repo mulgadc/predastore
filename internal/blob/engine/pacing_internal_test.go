@@ -262,13 +262,13 @@ func TestTheRetainedSweepKeepsItsCadenceThroughALongPass(t *testing.T) {
 	if elapsed < 45*time.Second {
 		t.Fatalf("pass took %v of fake time; too short to test the cadence", elapsed)
 	}
-	if len(sweeps) < int(elapsed/RetainedSweepInterval)-1 {
+	if len(sweeps) < int(elapsed/retainedSweepInterval)-1 {
 		t.Fatalf("%d retained sweeps in a %v pass", len(sweeps), elapsed)
 	}
 	last := start
 	for _, at := range sweeps {
 		// One buffer's wait is the most a sweep can slip past its cadence.
-		if gap := at.Sub(last); gap > RetainedSweepInterval+5*time.Second {
+		if gap := at.Sub(last); gap > retainedSweepInterval+5*time.Second {
 			t.Fatalf("retained sweep gap %v", gap)
 		}
 		last = at
