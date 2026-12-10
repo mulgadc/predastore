@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"path/filepath"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,47 +13,44 @@ import (
 )
 
 // TestLogStore_PrefixTrimDoesNotBlockAppends trims the prefix a snapshot
-// covers, as raft's compactLogs does, while the leader keeps appending. Every
-// append waits on the trim's write transaction, so no append may wait long.
+// covers, as raft's compactLogs does, and appends one entry between each two
+// batches of the trim. An append that waits for the whole trim fails it.
 func TestLogStore_PrefixTrimDoesNotBlockAppends(t *testing.T) {
-	if testing.Short() {
-		t.Skip("fills a log of 200,000 entries")
-	}
-	const entries = 200_000
 	store, err := openLogStore(filepath.Join(t.TempDir(), "raft.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { store.Close() })
-	fillLog(t, store, 1, entries, 1<<10)
+	fillLog(t, store, 1, 3_000, 16)
 
-	var stop atomic.Bool
-	var worst time.Duration
-	appends := 0
-	started := make(chan struct{})
-	appendErr := make(chan error, 1)
-	go func() {
-		close(started)
-		for next := uint64(entries + 1); !stop.Load(); next++ {
-			start := time.Now()
-			if err := store.StoreLogs([]*raft.Log{{Index: next, Term: 1, Type: raft.LogCommand, Data: []byte("v")}}); err != nil {
-				appendErr <- err
-				return
+	calls := recordDeletes(store, 0)
+	del := store.deleteRange
+	next := uint64(3_001)
+	var appends sync.WaitGroup
+	store.deleteRange = func(from, to uint64) error {
+		if len(*calls) > 0 {
+			appended := make(chan error, 1)
+			index := next
+			appends.Go(func() {
+				appended <- store.StoreLogs([]*raft.Log{{Index: index, Term: 1, Type: raft.LogCommand, Data: []byte("v")}})
+			})
+			next++
+			// A budget for a trim that blocks appends; a correct trim never reaches it.
+			select {
+			case err := <-appended:
+				if err != nil {
+					return err
+				}
+			case <-time.After(30 * time.Second):
+				return errors.New("an append waited for the whole trim")
 			}
-			worst = max(worst, time.Since(start))
-			appends++
 		}
-		appendErr <- nil
-	}()
-	<-started
-	require.NoError(t, store.DeleteRange(1, entries-1))
-	stop.Store(true)
-	require.NoError(t, <-appendErr)
+		return del(from, to)
+	}
+	trimErr := store.DeleteRange(1, 2_499)
+	appends.Wait()
+	require.NoError(t, trimErr)
 
-	first, err := store.FirstIndex()
-	require.NoError(t, err)
-	require.Equal(t, uint64(entries), first)
-	t.Logf("worst of %d appends %v", appends, worst)
-	require.Positive(t, appends, "no append overlapped the trim")
-	require.Less(t, worst, 250*time.Millisecond)
+	require.Equal(t, [][2]uint64{{1, 1_000}, {1_001, 2_000}, {2_001, 2_499}}, *calls)
+	assertLogRange(t, store, 2_500, 3_002)
 }
 
 // recordDeletes makes store's deletes visible to the test, failing the one
