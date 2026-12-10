@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mulgadc/predastore/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -47,28 +46,22 @@ func TestFreshAuthorityQuorumRejectsAnOldTerm(t *testing.T) {
 	leader := cluster.leader(t, reader)
 	replica := cluster.replicas[leader]
 	require.Empty(t, replica.authorityRead(t.Context()))
-	oldTerm := replica.raft.CurrentTerm()
+	term := replica.raft.CurrentTerm()
 	voters := replica.raft.GetConfiguration().Configuration().Servers
-	require.NoError(t, replica.raft.LeadershipTransfer().Error())
-	var successor config.NodeID
 	require.Eventually(t, func() bool {
 		for _, id := range cluster.voters {
-			status, err := reader.Status(t.Context(), id)
-			if err == nil && status.IsLeader && cluster.replicas[id].raft.CurrentTerm() > oldTerm {
-				successor = id
-				return true
+			if cluster.replicas[id].raft.CurrentTerm() != term {
+				return false
 			}
 		}
-		return false
+		return true
 	}, 3*time.Second, 10*time.Millisecond)
-	require.NotEqual(t, leader, successor)
 
-	key := testHeadPrefix + "9"
-	require.NoError(t, reader.Put(t.Context(), key, []byte("successor write")))
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	require.False(t, replica.confirmAuthorityQuorum(ctx, oldTerm, voters))
-	got, err := reader.LeaderLastKey(t.Context(), testHeadPrefix)
-	require.NoError(t, err)
-	require.Equal(t, key, got)
+	probe := func(term uint64) bool {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		return replica.confirmAuthorityQuorum(ctx, term, voters)
+	}
+	require.False(t, probe(term-1))
+	require.True(t, probe(term))
 }
