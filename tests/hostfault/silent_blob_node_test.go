@@ -25,6 +25,7 @@ import (
 	"github.com/mulgadc/predastore"
 	"github.com/mulgadc/predastore/internal/config"
 	"github.com/mulgadc/predastore/internal/testcerts"
+	"github.com/mulgadc/predastore/internal/transport"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,10 +35,6 @@ const (
 	account   = "123456789012"
 	accessKey = "AKIAHOSTFAULTTEST000"
 	secretKey = "hostfault-secret-key-for-tests-only-0000"
-
-	// handshakeIdleTimeout is the dial side's QUIC handshake idle timeout
-	// in internal/transport/quic.go: how long one dial to a silent peer waits.
-	handshakeIdleTimeout = 5 * time.Second
 )
 
 // silentPeer is a UDP socket that reads QUIC datagrams and never answers, as a
@@ -252,8 +249,9 @@ func TestGateDoesNotRedialASilentBlobNodeOnEachPut(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 	dials := peer.attempts() - before
+	t.Logf("5 PUTs took %s and made %d new dials to the silent node", elapsed, dials)
 
-	require.Less(t, elapsed, handshakeIdleTimeout,
+	require.Less(t, elapsed, transport.DialHandshakeIdleTimeout(),
 		"5 PUTs took %s and made %d new dials to the silent node: each PUT waited for a dial to it", elapsed, dials)
 	require.LessOrEqual(t, dials, 2,
 		"5 PUTs made %d new dials to the silent node", dials)
@@ -269,8 +267,10 @@ func TestGateDoesNotRedialASilentBlobNodeOnEachPut(t *testing.T) {
 	start = time.Now()
 	overwrite := []byte("first object, overwritten")
 	status, out := g.do(t, http.MethodPut, "first", overwrite)
+	elapsed = time.Since(start)
 	require.Equal(t, http.StatusOK, status, "overwrite: %s", out)
-	require.Less(t, time.Since(start), handshakeIdleTimeout,
+	t.Logf("the overwrite took %s", elapsed)
+	require.Less(t, elapsed, transport.DialHandshakeIdleTimeout(),
 		"an overwrite waited for a dial to the silent node")
 	status, got := g.do(t, http.MethodGet, "first", nil)
 	require.Equal(t, http.StatusOK, status, "GET first: %s", got)

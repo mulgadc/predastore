@@ -36,6 +36,7 @@ import (
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	"github.com/mulgadc/predastore"
 	"github.com/mulgadc/predastore/internal/config"
+	"github.com/mulgadc/predastore/internal/transport"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,16 +47,6 @@ const (
 	accessKey = "AKIAFROZENHOLDER0000"
 	secretKey = "frozenholder-secret-key-for-tests-only00"
 
-	// frozenHolderBound is how long a PUT may wait for a holder that stopped
-	// answering on a pooled connection. It is above the blob lane's 10 s idle
-	// timeout and far below the 45 s shard commit bound.
-	frozenHolderBound = 15 * time.Second
-
-	// quietPause is a stop that a live holder can make, for example under
-	// memory pressure. It is more than one keepalive period of the blob lane
-	// (5 s) and less than its idle timeout.
-	quietPause = 6 * time.Second
-
 	// recoveryBound is how soon a holder that answers again gets shards while
 	// PUTs continue.
 	recoveryBound = 10 * time.Second
@@ -65,6 +56,16 @@ const (
 	// degradedHeader names a PUT that committed short of a holder.
 	degradedHeader = "X-Spx-Degraded-Write"
 )
+
+// frozenHolderBound is how long a PUT may wait for a holder that stopped
+// answering on a pooled connection: above the blob lane's idle timeout, which
+// the PUT waits out, and far below the 45 s shard commit bound.
+func frozenHolderBound() time.Duration { return transport.ShortMaxIdleTimeout() * 3 / 2 }
+
+// quietPause is a stop that a live holder can make, for example under memory
+// pressure: more than one keepalive period (half the idle timeout), less than
+// the idle timeout.
+func quietPause() time.Duration { return transport.ShortMaxIdleTimeout() * 3 / 5 }
 
 // Hosts verify a QUIC peer against the system roots, which a process reads
 // once, so the one certificate every test uses is trusted through
@@ -440,7 +441,7 @@ func (g gate) warmUp(t testing.TB, r *relay, failures *atomic.Int64) {
 			r.sent.Load()-sent >= int64(len(body))/2 && failures.Load() == failed {
 			return
 		}
-		time.Sleep(time.Second)
+		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("the gate never wrote a shard to the holder through the relay")
 }
@@ -491,7 +492,7 @@ func TestPutDoesNotWaitOutAPooledConnectionToAFrozenHolder(t *testing.T) {
 	t.Logf("PUT on the pooled connection to a frozen holder took %s", elapsed)
 	require.Equal(t, http.StatusOK, status, "PUT with a frozen holder: %s", out)
 	require.Equal(t, conns, r.connections(), "the gate dialled the holder again; the pooled connection was not the one tested")
-	require.Less(t, elapsed, frozenHolderBound,
+	require.Less(t, elapsed, frozenHolderBound(),
 		"the PUT waited %s for a holder that stopped answering on a pooled connection", elapsed)
 	require.Equal(t, "1", h.Get(degradedHeader), "the PUT did not commit short of the frozen holder")
 	g.requireRead(t, "frozen", body)
@@ -565,6 +566,7 @@ func TestGetReadingFromAHolderThatFreezesReturnsTheObject(t *testing.T) {
 // in flight, keeps its pooled connection: the writes complete at full width
 // and the gate opens no new connection to it.
 func TestAQuietLiveHolderKeepsItsPooledConnection(t *testing.T) {
+	setShortMaxIdleTimeout(t, quietHolderIdleTimeout)
 	failures := countShardFailures(t)
 	r := newRelay(t, "127.0.0.2", "127.0.0.3")
 	g := startCluster(t, r)
@@ -601,7 +603,7 @@ func TestAQuietLiveHolderKeepsItsPooledConnection(t *testing.T) {
 		require.Less(t, time.Since(frozenAt), time.Second, "no shard data went to the holder")
 		time.Sleep(10 * time.Millisecond)
 	}
-	time.Sleep(quietPause)
+	time.Sleep(quietPause())
 	r.frozen.Store(false)
 	wg.Wait()
 
@@ -609,7 +611,7 @@ func TestAQuietLiveHolderKeepsItsPooledConnection(t *testing.T) {
 		require.Equal(t, http.StatusOK, status, "PUT large-%d", i)
 		require.Empty(t, degraded[i], "PUT large-%d committed short of the paused holder", i)
 	}
-	require.Equal(t, conns, r.connections(), "the gate opened a new connection to a holder that paused for %s", quietPause)
+	require.Equal(t, conns, r.connections(), "the gate opened a new connection to a holder that paused for %s", quietPause())
 	require.Equal(t, failed, failures.Load(), "a shard write to the paused holder failed")
 	for i, body := range bodies {
 		g.requireRead(t, fmt.Sprintf("large-%d", i), body)
