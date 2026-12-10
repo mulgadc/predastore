@@ -108,6 +108,11 @@ func TestRaftFailedInstallsRetainUsableSnapshot(t *testing.T) {
 	cfg := raft.DefaultConfig()
 	cfg.LocalID = "receiver"
 	cfg.LogOutput = io.Discard
+	// The 1 s defaults cost 3.3 s across two starts; 50 ms took 0.2 s
+	// (Xeon Gold 6148, 8 vCPU). Raft needs the lease at or below the heartbeat.
+	cfg.HeartbeatTimeout = 50 * time.Millisecond
+	cfg.ElectionTimeout = 50 * time.Millisecond
+	cfg.LeaderLeaseTimeout = 50 * time.Millisecond
 	members := raft.Configuration{Servers: []raft.Server{{ID: cfg.LocalID, Address: addr}}}
 	prior, err := store.active.Create(raft.SnapshotVersionMax, 1, 1, members, 1, receiver)
 	require.NoError(t, err)

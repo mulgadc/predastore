@@ -8,12 +8,15 @@ import (
 	"github.com/hashicorp/raft"
 )
 
-const (
-	// stallBound is how long a leader's raft log write may run before the
-	// replica withdraws. A healthy write takes milliseconds; a stalled drive
-	// holds one for its 10 s I/O timeout.
+// stallBound is how long a leader's raft log write may run before the
+// replica withdraws. A healthy write takes milliseconds; a stalled drive
+// holds one for its 10 s I/O timeout. Vars so that tests can shorten them.
+var (
 	stallBound = 2 * time.Second
 	stallPoll  = 250 * time.Millisecond
+)
+
+const (
 	// rejoinBarrierWait bounds how long the barrier a replica that kept
 	// leadership commits before it serves again waits to be queued.
 	rejoinBarrierWait = time.Second
