@@ -42,6 +42,9 @@ type shardFaults struct {
 	// phantom never prepares the shard: a concurrent writer publishes a newer
 	// generation on that node instead, and the put's outcome reads as unknown.
 	phantom []uint32
+	// closeOnce drains the first Put of each key at the index, then fails it
+	// as a closed connection; every later Put of it goes through.
+	closeOnce []uint32
 }
 
 // faultyBlob forwards to real blob nodes, except where the armed faults say.
@@ -56,6 +59,12 @@ type faultyBlob struct {
 	// epoch, so a test can say which generation a write released.
 	released  []blob.ReleaseRequest
 	committed map[uint64]int
+	// closed records the positions closeOnce has already failed.
+	closed map[shardID]bool
+	// evict, when set, drops the gate's connection to a node; closeOnce calls
+	// it once until the next newBatch, as one stall eviction does.
+	evict     func(config.NodeID)
+	evictOnce *sync.Once
 	// readsDown are nodes that answer no read, as a restarted node that lost
 	// its row would.
 	readsDown []config.NodeID
@@ -111,6 +120,39 @@ func (f *faultyBlob) arm(s shardFaults) {
 	f.armed = s
 }
 
+// evictFirst drops the connection to node, the first time since newBatch.
+// Every other caller waits until that eviction is complete.
+func (f *faultyBlob) evictFirst(node config.NodeID) {
+	f.mu.Lock()
+	evict, once := f.evict, f.evictOnce
+	f.mu.Unlock()
+	if evict != nil && once != nil {
+		once.Do(func() { evict(node) })
+	}
+}
+
+// newBatch lets the next closeOnce failure evict a connection again.
+func (f *faultyBlob) newBatch() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.evictOnce = &sync.Once{}
+}
+
+// closeFirst reports whether this is the first Put of its key and index.
+func (f *faultyBlob) closeFirst(req blob.PutRequest) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id := shardID{key: req.Key, index: req.Index}
+	if f.closed[id] {
+		return false
+	}
+	if f.closed == nil {
+		f.closed = map[shardID]bool{}
+	}
+	f.closed[id] = true
+	return true
+}
+
 func (f *faultyBlob) faults() shardFaults {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -122,6 +164,10 @@ func (f *faultyBlob) Put(
 ) (*blob.PutResponse, error) {
 	armed := f.faults()
 	switch {
+	case slices.Contains(armed.closeOnce, req.Index) && f.closeFirst(req):
+		_, _ = io.Copy(io.Discard, body)
+		f.evictFirst(node)
+		return nil, fmt.Errorf("stream body to node %d: %w", node, transport.ErrConnClosed)
 	case slices.Contains(armed.failPut, req.Index):
 		_, _ = io.Copy(io.Discard, body)
 		return nil, errInjected
@@ -163,6 +209,7 @@ func (f *faultyBlob) Commit(ctx context.Context, node config.NodeID, req blob.Co
 // transport. Only metadata is faked: meta quorum is not what these tests ask.
 type realStoreGate struct {
 	mc    *fakeMeta
+	pool  *rpc.ConnPool
 	bc    *faultyBlob
 	ring  *placement.Ring
 	cfg   Config
@@ -237,6 +284,7 @@ func newRealStoreGate(t testing.TB, p rsProfile) *realStoreGate {
 	// The production profile: degraded writes and hinted handoff on.
 	return &realStoreGate{
 		mc:   newFakeMeta(),
+		pool: pool,
 		bc:   &faultyBlob{BlobClient: client, epochs: epochs},
 		ring: placement.NewRing(ids),
 		cfg: Config{

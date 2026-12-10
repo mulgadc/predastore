@@ -187,6 +187,12 @@ func TestQUICPeerCloseIsConnClosed(t *testing.T) {
 	if _, err := dc.AcceptStream(ctx); !errors.Is(err, transport.ErrConnClosed) {
 		t.Fatalf("closing side: got %v, want ErrConnClosed", err)
 	}
+	if _, err := ac.OpenStream(ctx); !errors.Is(err, transport.ErrConnClosed) {
+		t.Fatalf("peer side open: got %v, want ErrConnClosed", err)
+	}
+	if _, err := dc.OpenStream(ctx); !errors.Is(err, transport.ErrConnClosed) {
+		t.Fatalf("closing side open: got %v, want ErrConnClosed", err)
+	}
 }
 
 func TestAddrLogsHostPort(t *testing.T) {

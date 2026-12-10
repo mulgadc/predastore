@@ -337,7 +337,7 @@ func (qc *QUICConn) Context() context.Context { return qc.conn.Context() }
 func (qc *QUICConn) OpenStream(ctx context.Context) (Stream, error) {
 	s, err := qc.conn.OpenStreamSync(ctx)
 	if err != nil {
-		return nil, err
+		return nil, translateConnErr(err)
 	}
 	return &QUICStream{s: s, laddr: qc.laddr, raddr: qc.raddr}, nil
 }

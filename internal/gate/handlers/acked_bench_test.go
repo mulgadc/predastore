@@ -2,12 +2,18 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/mulgadc/predastore/internal/config"
+	"github.com/mulgadc/predastore/internal/gate/model"
+	"github.com/mulgadc/predastore/internal/gate/placement"
 )
 
 // quietLogs discards logging for one benchmark. The blob stores log as they
@@ -78,6 +84,88 @@ func BenchmarkPutObjectRealStoreDegraded(b *testing.B) {
 			})
 		}
 	}
+}
+
+// BenchmarkPutObjectRealStoreClosedConnection is an RS(2,1) write whose first
+// Put of one shard fails on a closed connection, at the common chunk size and
+// the largest one-stripe object.
+func BenchmarkPutObjectRealStoreClosedConnection(b *testing.B) {
+	for _, sz := range []struct {
+		name string
+		size int
+	}{{"4MiB", 4 << 20}, {"8MiB", 8 << 20}} {
+		b.Run("rs-2-1/"+sz.name, func(b *testing.B) {
+			quietLogs(b)
+			g := newRealStoreGate(b, rsProfiles[0])
+			g.bc.arm(shardFaults{closeOnce: []uint32{1}})
+			body := bytes.Repeat([]byte("x"), sz.size)
+			b.SetBytes(int64(sz.size))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				if rr := g.put(fmt.Sprintf("k%09d", i), body); rr.Code != http.StatusOK {
+					b.Fatalf("put: %d %s", rr.Code, rr.Body.String())
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkPutObjectClosedConnectionBurst is a batch of concurrent RS(2,1)
+// chunk writes whose shard 1 all go to one holder when the gate evicts its
+// connection to it: each resends on the one replacement connection.
+func BenchmarkPutObjectClosedConnectionBurst(b *testing.B) {
+	const batch = 8
+	quietLogs(b)
+	g := newRealStoreGate(b, rsProfiles[0])
+	keys := keysWithHolder(b, g.ring, 1, config.NodeID(1), batch*b.N)
+	g.bc.evict = func(node config.NodeID) {
+		if c, err := g.pool.Dial(context.Background(), node); err == nil {
+			g.pool.Evict(c)
+		}
+	}
+	g.bc.arm(shardFaults{closeOnce: []uint32{1}})
+	body := bytes.Repeat([]byte("x"), 4<<20)
+	var short, failed atomic.Int64
+	b.SetBytes(batch * int64(len(body)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		g.bc.newBatch()
+		var wg sync.WaitGroup
+		for j := range batch {
+			wg.Go(func() {
+				rr := g.put(keys[i*batch+j], body)
+				switch {
+				case rr.Code != http.StatusOK:
+					failed.Add(1)
+				case rr.Header().Get(degradedWriteHeader) != "":
+					short.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+	}
+	b.ReportMetric(float64(short.Load())/float64(b.N), "short/batch")
+	b.ReportMetric(float64(failed.Load())/float64(b.N), "failed/batch")
+}
+
+// keysWithHolder returns n keys of bucket bkt whose shard at index is placed on holder.
+func keysWithHolder(b *testing.B, ring *placement.Ring, index int, holder config.NodeID, n int) []string {
+	b.Helper()
+	keys := make([]string, 0, n)
+	for i := 0; len(keys) < n; i++ {
+		key := fmt.Sprintf("k%09d", i)
+		nodes, err := ring.Nodes(model.ObjectHash("bkt", key), 3)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if nodes[index] == holder {
+			keys = append(keys, key)
+		}
+	}
+
+	return keys
 }
 
 // BenchmarkPutObjectSilentHolder is an RS(2,1) write while one holder takes
