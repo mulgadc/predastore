@@ -250,7 +250,32 @@ func listenQUICConfig() *quic.Config {
 // The connection takes the lower of both ends' idle timeouts, so this applies
 // at both ends. A live peer acknowledges a keepalive from its connection loop,
 // which no disk write waits on.
-const shortMaxIdleTimeout = 10 * time.Second
+var shortMaxIdleTimeout = 10 * time.Second
+
+// dialHandshakeIdleTimeout is how long one dial waits for a silent peer.
+var dialHandshakeIdleTimeout = 5 * time.Second
+
+// ShortMaxIdleTimeout reports the idle timeout of a short-idle connection.
+func ShortMaxIdleTimeout() time.Duration { return shortMaxIdleTimeout }
+
+// SetShortMaxIdleTimeout lets a test that waits out the idle timeout shorten
+// it. Call it before any dial, and call restore after the last connection ends.
+func SetShortMaxIdleTimeout(d time.Duration) (restore func()) {
+	prev := shortMaxIdleTimeout
+	shortMaxIdleTimeout = d
+	return func() { shortMaxIdleTimeout = prev }
+}
+
+// DialHandshakeIdleTimeout reports how long one dial waits for a silent peer.
+func DialHandshakeIdleTimeout() time.Duration { return dialHandshakeIdleTimeout }
+
+// SetDialHandshakeIdleTimeout lets a test that dials a silent peer shorten the
+// wait. Call it before any dial, and call restore after the last dial ends.
+func SetDialHandshakeIdleTimeout(d time.Duration) (restore func()) {
+	prev := dialHandshakeIdleTimeout
+	dialHandshakeIdleTimeout = d
+	return func() { dialHandshakeIdleTimeout = prev }
+}
 
 func (qt *QUICTransport) dialConfig(remote net.Addr) *quic.Config {
 	cfg := dialQUICConfig()
@@ -262,7 +287,7 @@ func (qt *QUICTransport) dialConfig(remote net.Addr) *quic.Config {
 
 func dialQUICConfig() *quic.Config {
 	return &quic.Config{
-		HandshakeIdleTimeout:           5 * time.Second,
+		HandshakeIdleTimeout:           dialHandshakeIdleTimeout,
 		KeepAlivePeriod:                15 * time.Second,
 		MaxIdleTimeout:                 60 * time.Second,
 		MaxIncomingStreams:             1000,

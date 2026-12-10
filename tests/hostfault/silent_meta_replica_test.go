@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/mulgadc/predastore/internal/config"
+	"github.com/mulgadc/predastore/internal/transport"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,15 +38,18 @@ func TestPutDoesNotWaitOnASilentMetaReplicaForTheVersioningStatus(t *testing.T) 
 
 	// A new bucket has no cached versioning status, so its first PUT reads it.
 	const fresh = "hostfault-fresh"
+	created := time.Now()
 	status, out := g.doAt(t, http.MethodPut, "/"+fresh, nil)
+	t.Logf("CreateBucket took %s", time.Since(created))
 	require.Equal(t, http.StatusOK, status, "CreateBucket: %s", out)
 
 	body := []byte("object in a bucket with no cached versioning status")
 	start := time.Now()
 	status, out = g.doAt(t, http.MethodPut, "/"+fresh+"/object", body)
 	elapsed := time.Since(start)
+	t.Logf("PUT to a fresh bucket took %s", elapsed)
 	require.Equal(t, http.StatusOK, status, "PUT: %s", out)
-	require.Less(t, elapsed, handshakeIdleTimeout/2,
+	require.Less(t, elapsed, transport.DialHandshakeIdleTimeout()/2,
 		"the PUT took %s: it waited for a dial to the silent meta replica", elapsed)
 
 	status, got := g.doAt(t, http.MethodGet, "/"+fresh+"/object", nil)
