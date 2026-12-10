@@ -114,6 +114,11 @@ func productionTimers(_ config.NodeID, cfg *Config) {
 // heartbeat timeout, and the election takes longer than the gate's attempts
 // last unless refusals are waited out.
 func TestLeaderStall_ProductionTimersStaleLeaderHint(t *testing.T) {
+	// The watchdog keeps its production values too. Registered first, the
+	// restore runs after every replica has stopped.
+	shortBound, shortPoll := stallBound, stallPoll
+	stallBound, stallPoll = prodStallBound, prodStallPoll
+	t.Cleanup(func() { stallBound, stallPoll = shortBound, shortPoll })
 	logs := newStallableLogs()
 	cluster := startMapHeadTestCluster(t, logs.option, productionTimers)
 	t.Cleanup(logs.unstall)

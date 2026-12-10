@@ -18,6 +18,9 @@ import (
 // its instruments to whichever provider is global the first time one is used.
 var metricReader *sdkmetric.ManualReader
 
+// The production watchdog values, kept for the test that needs them.
+var prodStallBound, prodStallPoll = stallBound, stallPoll
+
 func TestMain(m *testing.M) {
 	// The stall tests took 6.6 s and 2.8 s at 2 s / 250 ms, and 2.9 s and
 	// 1.35 s at 500 ms / 50 ms (Xeon Gold 6148, 8 vCPU).
