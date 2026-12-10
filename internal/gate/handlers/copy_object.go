@@ -13,6 +13,10 @@ import (
 	"github.com/mulgadc/predastore/internal/telemetry"
 )
 
+// maxCopySourceSize is the largest source one CopyObject copies, as on AWS.
+// A larger object is copied in parts with UploadPartCopy.
+const maxCopySourceSize int64 = 5 * 1024 * 1024 * 1024
+
 // CopyObject serves PUT /{bucket}/{key} carrying x-amz-copy-source. The
 // source is streamed stripe by stripe into the same streaming write
 // PutObject uses, so the destination gets its own placement record, its own
@@ -95,6 +99,12 @@ func CopyObject(mc MetaClient, bc BlobClient, ring *placement.Ring, cache *Bucke
 		// Evaluated against the record that is then streamed, so the condition
 		// and the copied bytes name the same source generation.
 		if refuseCopySource(w, r, srcPlace) {
+			return
+		}
+		if srcSize > maxCopySourceSize {
+			WriteS3Error(w, r, http.StatusBadRequest, "InvalidRequest",
+				"The specified copy source is larger than the maximum allowable size for a copy source: "+
+					strconv.FormatInt(maxCopySourceSize, 10))
 			return
 		}
 
