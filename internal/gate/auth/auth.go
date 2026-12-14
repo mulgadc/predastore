@@ -548,9 +548,8 @@ func (p *NATSIAMProvider) lookupSessionCredentials(ctx context.Context, accessKe
 				"accessKeyID", accessKeyID, "accountID", cred.AccountID,
 				"sessionName", cred.SessionName, "underlyingRoleARN", cred.UnderlyingRoleARN, "err", arnErr)
 		case arnAccount != cred.AccountID:
-			// Spinifex rejects cross-account assume at mint, so a mismatch here
-			// means a corrupt/misfiled record — fail closed (defence-in-depth
-			// against resolving a same-named role in the session's own account).
+			// STS binds the session to the role account when it mints credentials.
+			// A mismatch means the record is corrupt or belongs to another account.
 			slog.Error("Assumed-role session ARN account disagrees with session account — failing closed",
 				"accessKeyID", accessKeyID, "sessionAccountID", cred.AccountID,
 				"arnAccountID", arnAccount, "underlyingRoleARN", cred.UnderlyingRoleARN)
