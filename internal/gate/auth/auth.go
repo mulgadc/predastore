@@ -549,7 +549,7 @@ func (p *NATSIAMProvider) lookupSessionCredentials(ctx context.Context, accessKe
 				"sessionName", cred.SessionName, "underlyingRoleARN", cred.UnderlyingRoleARN, "err", arnErr)
 		case arnAccount != cred.AccountID:
 			// STS binds the session to the role account when it mints credentials.
-			// A mismatch means the record is corrupt or belongs to another account.
+			// If the accounts differ, skip role resolution and return no role policies.
 			slog.Error("Assumed-role session ARN account disagrees with session account — failing closed",
 				"accessKeyID", accessKeyID, "sessionAccountID", cred.AccountID,
 				"arnAccountID", arnAccount, "underlyingRoleARN", cred.UnderlyingRoleARN)
