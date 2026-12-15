@@ -12,11 +12,14 @@ CONSTANTS
 ASSUME None \notin UNION {Clients, Buckets, Keys, Data}
 
 VARIABLES
-  request,    \* request[c]  : the request client c is waiting on, or None
-  response,   \* response[c] : the response to client c's current or last request, or None
-  state       \* state[b]    : None, or a function from Keys to Data or None
+  request,    \* request[c]    : the in-flight request client c is waiting on, or None.
+  response,   \* response[c]   : the response to client c's current or last request, or None.
+  buckets,    \* {b1, ...}     : the set of all live buckets.
+  objects     \* objects[b, k] : each live object's stored data, by <<bucket, key>>.
 
-vars == <<request, response, state>>
+store == <<buckets, objects>>
+
+vars == <<request, response, buckets, objects>>
 
 \* ---- Status codes ----
 
@@ -32,11 +35,11 @@ ServerErrors == {InternalServerError, ServiceUnavailable}
 
 \* ---- State helpers ----
 
-BucketExists(b)    == state[b] /= None
+BucketExists(b)    == b \in buckets
 
-ObjectExists(b, k) == BucketExists(b) /\ state[b][k] /= None
+ObjectExists(b, k) == <<b, k>> \in DOMAIN objects
 
-BucketContents(b)  == {k \in Keys : state[b][k] /= None}
+BucketContents(b)  == {k \in Keys : ObjectExists(b, k)}
 
 Reply(c, res) ==
   /\ response' = [response EXCEPT ![c] = [op |-> request[c].op] @@ res]
@@ -48,16 +51,16 @@ CreateBucketRequests  == [op : {"CreateBucket"}, bucket : Buckets]
 CreateBucketResponses == [op : {"CreateBucket"}, status : {Ok, Conflict} \union ServerErrors]
 
 CreateBucket(c, req) ==
-  LET EmptyBucket == [k \in Keys |-> None]
-  IN /\ req \in CreateBucketRequests
-     /\ \/ \* The bucket does not exist, so create it empty.
-           /\ ~BucketExists(req.bucket)
-           /\ state' = [state EXCEPT ![req.bucket] = EmptyBucket]
-           /\ Reply(c, [status |-> Ok])
-        \/ \* The bucket already exists.
-           /\ BucketExists(req.bucket)
-           /\ Reply(c, [status |-> Conflict])
-           /\ UNCHANGED state
+  /\ req \in CreateBucketRequests
+  /\ \/ \* The bucket does not exist, so create it empty.
+        /\ ~BucketExists(req.bucket)
+        /\ buckets' = buckets \union {req.bucket}
+        /\ Reply(c, [status |-> Ok])
+     \/ \* The bucket already exists.
+        /\ BucketExists(req.bucket)
+        /\ Reply(c, [status |-> Conflict])
+        /\ UNCHANGED buckets
+  /\ UNCHANGED objects
 
 \* ---- HeadBucket (https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadBucket.html) ----
 
@@ -72,8 +75,7 @@ HeadBucket(c, req) ==
      \/ \* The bucket does not exist.
         /\ ~BucketExists(req.bucket)
         /\ Reply(c, [status |-> NotFound])
-  \* A read does not change the state.
-  /\ UNCHANGED state
+  /\ UNCHANGED store
 
 \* ---- ListObjectsV2 (https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html) ----
 
@@ -89,8 +91,7 @@ ListObjectsV2(c, req) ==
      \/ \* The bucket does not exist.
         /\ ~BucketExists(req.bucket)
         /\ Reply(c, [status |-> NotFound])
-  \* A read does not change the state.
-  /\ UNCHANGED state
+  /\ UNCHANGED store
 
 \* ---- DeleteBucket (https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteBucket.html) ----
 
@@ -102,17 +103,18 @@ DeleteBucket(c, req) ==
   /\ \/ \* The bucket exists and is empty, so delete it.
         /\ BucketExists(req.bucket)
         /\ BucketContents(req.bucket) = {}
-        /\ state' = [state EXCEPT ![req.bucket] = None]
+        /\ buckets' = buckets \ {req.bucket}
         /\ Reply(c, [status |-> NoContent])
      \/ \* The bucket does not exist.
         /\ ~BucketExists(req.bucket)
         /\ Reply(c, [status |-> NotFound])
-        /\ UNCHANGED state
+        /\ UNCHANGED buckets
      \/ \* The bucket is not empty.
         /\ BucketExists(req.bucket)
         /\ BucketContents(req.bucket) /= {}
         /\ Reply(c, [status |-> Conflict])
-        /\ UNCHANGED state
+        /\ UNCHANGED buckets
+  /\ UNCHANGED objects
 
 \* ---- PutObject (https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html) ----
 
@@ -123,12 +125,13 @@ PutObject(c, req) ==
   /\ req \in PutObjectRequests
   /\ \/ \* The bucket exists, so write the object.
         /\ BucketExists(req.bucket)
-        /\ state' = [state EXCEPT ![req.bucket][req.key] = req.body]
+        /\ objects' = (<<req.bucket, req.key>> :> req.body) @@ objects
         /\ Reply(c, [status |-> Ok])
      \/ \* The bucket does not exist.
         /\ ~BucketExists(req.bucket)
         /\ Reply(c, [status |-> NotFound])
-        /\ UNCHANGED state
+        /\ UNCHANGED objects
+  /\ UNCHANGED buckets
 
 \* ---- GetObject (https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html) ----
 
@@ -140,12 +143,11 @@ GetObject(c, req) ==
   /\ req \in GetObjectRequests
   /\ \/ \* The object exists, so return its data.
         /\ ObjectExists(req.bucket, req.key)
-        /\ Reply(c, [status |-> Ok, body |-> state[req.bucket][req.key]])
+        /\ Reply(c, [status |-> Ok, body |-> objects[<<req.bucket, req.key>>]])
      \/ \* The object does not exist.
         /\ ~ObjectExists(req.bucket, req.key)
         /\ Reply(c, [status |-> NotFound])
-  \* A read does not change the state.
-  /\ UNCHANGED state
+  /\ UNCHANGED store
 
 \* ---- CopyObject (https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html) ----
 
@@ -161,17 +163,18 @@ CopyObject(c, req) ==
      /\ \/ \* The source and destination exist and are different, so copy the object.
            /\ SrcAndDstExist
            /\ ~SrcAndDstIdentical
-           /\ state' = [state EXCEPT ![req.dstBucket][req.dstKey] = state[req.srcBucket][req.srcKey]]
+           /\ objects' = (<<req.dstBucket, req.dstKey>> :> objects[<<req.srcBucket, req.srcKey>>]) @@ objects
            /\ Reply(c, [status |-> Ok])
         \/ \* The source object or the destination bucket does not exist.
            /\ ~SrcAndDstExist
            /\ Reply(c, [status |-> NotFound])
-           /\ UNCHANGED state
+           /\ UNCHANGED objects
         \/ \* The source and destination are the same object.
            /\ SrcAndDstExist
            /\ SrcAndDstIdentical
            /\ Reply(c, [status |-> BadRequest])
-           /\ UNCHANGED state
+           /\ UNCHANGED objects
+     /\ UNCHANGED buckets
 
 \* ---- DeleteObject (https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html) ----
 
@@ -182,12 +185,13 @@ DeleteObject(c, req) ==
   /\ req \in DeleteObjectRequests
   /\ \/ \* The bucket exists, so delete the key. This also succeeds if the key does not exist.
         /\ BucketExists(req.bucket)
-        /\ state' = [state EXCEPT ![req.bucket][req.key] = None]
+        /\ objects' = [x \in DOMAIN objects \ {<<req.bucket, req.key>>} |-> objects[x]]
         /\ Reply(c, [status |-> NoContent])
      \/ \* The bucket does not exist.
         /\ ~BucketExists(req.bucket)
         /\ Reply(c, [status |-> NotFound])
-        /\ UNCHANGED state
+        /\ UNCHANGED objects
+  /\ UNCHANGED buckets
 
 \* ---- Request/Response sets ----
 
@@ -215,13 +219,13 @@ Send(c) ==
   /\ request[c] = None
   /\ \E req \in Requests : request' = [request EXCEPT ![c] = req]
   /\ response' = [response EXCEPT ![c] = None]
-  /\ UNCHANGED state
+  /\ UNCHANGED store
 
 Receive(c) ==
   /\ request[c] /= None
   /\ response[c] /= None
   /\ request' = [request EXCEPT ![c] = None]
-  /\ UNCHANGED <<response, state>>
+  /\ UNCHANGED <<response, store>>
 
 ClientNext == \E c \in Clients : Send(c) \/ Receive(c)
 
@@ -243,7 +247,7 @@ Handle(c) ==
 Fail(c) ==
   /\ request[c] /= None
   /\ \E err \in ServerErrors : Reply(c, [status |-> err])
-  /\ UNCHANGED state
+  /\ UNCHANGED store
 
 ServerNext == \E c \in Clients : Handle(c) \/ Fail(c)
 
@@ -252,7 +256,8 @@ ServerNext == \E c \in Clients : Handle(c) \/ Fail(c)
 Init ==
   /\ request  = [c \in Clients |-> None]
   /\ response = [c \in Clients |-> None]
-  /\ state    = [b \in Buckets |-> None]
+  /\ buckets  = {}
+  /\ objects  = <<>>
 
 Next == ClientNext \/ ServerNext
 
@@ -263,6 +268,8 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 TypeOK ==
   /\ request  \in [Clients -> Requests \union {None}]
   /\ response \in [Clients -> Responses \union {None}]
-  /\ state    \in [Buckets -> [Keys -> Data \union {None}] \union {None}]
+  /\ buckets  \subseteq Buckets
+  /\ DOMAIN objects \subseteq Buckets \X Keys
+  /\ \A o \in DOMAIN objects : objects[o] \in Data
 
 ====
