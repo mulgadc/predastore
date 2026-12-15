@@ -215,9 +215,9 @@ Responses == CreateBucketResponses
 
 \* ---- Client actions ----
 
-Send(c) ==
+Send(c, req) ==
   /\ request[c] = None
-  /\ \E req \in Requests : request' = [request EXCEPT ![c] = req]
+  /\ request' = [request EXCEPT ![c] = req]
   /\ response' = [response EXCEPT ![c] = None]
   /\ UNCHANGED store
 
@@ -226,8 +226,6 @@ Receive(c) ==
   /\ response[c] /= None
   /\ request' = [request EXCEPT ![c] = None]
   /\ UNCHANGED <<response, store>>
-
-ClientNext == \E c \in Clients : Send(c) \/ Receive(c)
 
 \* ---- Server actions ----
 
@@ -244,12 +242,10 @@ Handle(c) ==
         \/ CopyObject(c, req)
         \/ DeleteObject(c, req)
 
-Fail(c) ==
+Fail(c, err) ==
   /\ request[c] /= None
-  /\ \E err \in ServerErrors : Reply(c, [status |-> err])
+  /\ Reply(c, [status |-> err])
   /\ UNCHANGED store
-
-ServerNext == \E c \in Clients : Handle(c) \/ Fail(c)
 
 \* ---- Spec ----
 
@@ -259,7 +255,13 @@ Init ==
   /\ buckets  = {}
   /\ objects  = <<>>
 
-Next == ClientNext \/ ServerNext
+\* One disjunct per action, with every choice bound in its quantifier. Spectacle
+\* shows each top-level disjunct as one action and its bound values as arguments.
+Next ==
+  \/ \E c \in Clients, req \in Requests : Send(c, req)
+  \/ \E c \in Clients : Receive(c)
+  \/ \E c \in Clients : Handle(c)
+  \/ \E c \in Clients, err \in ServerErrors : Fail(c, err)
 
 Fairness == \A c \in Clients : WF_vars(Handle(c))
 
