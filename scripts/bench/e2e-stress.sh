@@ -272,8 +272,8 @@ aws_s3() {
     AWS_DEFAULT_REGION="$REGION" \
     AWS_REQUEST_CHECKSUM_CALCULATION=when_required \
     AWS_RESPONSE_CHECKSUM_VALIDATION=when_required \
-    PYTHONWARNINGS=ignore \
-        aws --no-cli-pager --no-verify-ssl --endpoint-url "$1" "${@:2}"
+    AWS_CA_BUNDLE="$CA_FILE" \
+        aws --no-cli-pager --endpoint-url "$1" "${@:2}"
 }
 
 # meta_status reports every meta replica's own view of raft. It is the only
