@@ -183,8 +183,8 @@ aws_s3() {
     AWS_DEFAULT_REGION="$REGION" \
     AWS_REQUEST_CHECKSUM_CALCULATION=when_required \
     AWS_RESPONSE_CHECKSUM_VALIDATION=when_required \
-    PYTHONWARNINGS=ignore \
-        aws --no-cli-pager --no-verify-ssl --endpoint-url "$ENDPOINT" "$@"
+    AWS_CA_BUNDLE="$CA_BUNDLE" \
+        aws --no-cli-pager "${TLS_FLAGS[@]}" --endpoint-url "$ENDPOINT" "$@"
 }
 
 write_aws_config() {
@@ -410,6 +410,8 @@ for config_name in $PERF_CONFIGS; do
         # config name is only a label for the results directory here.
         HOST_LIST="$EXTERNAL"
         ENDPOINT="https://${EXTERNAL%%,*}"
+        CA_BUNDLE=""
+        TLS_FLAGS=(--no-verify-ssl)
         echo "Measuring external $config_name ($HOST_LIST)"
     else
         [ -f "$CONFIG_DIR/$config_name.toml" ] || { echo "missing config: $config_name" >&2; exit 1; }
@@ -425,6 +427,10 @@ for config_name in $PERF_CONFIGS; do
         CURRENT_CONFIG="$config_name"
         echo "Starting $config_name ($HOST_LIST)"
         "$SCRIPTS_DIR/start.sh" -w "$config_name"
+        # Verify against the cert start.sh made; the AWS CLI binary ignores
+        # PYTHONWARNINGS, so --no-verify-ssl prints a warning per request.
+        CA_BUNDLE="$PREDA_DIR/server.pem"
+        TLS_FLAGS=()
         cp "$CONFIG_FILE" "$RUN_DIR/$config_name.toml"
     fi
 
